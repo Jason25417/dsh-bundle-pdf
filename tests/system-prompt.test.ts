@@ -196,7 +196,7 @@ test('search tools have distinct matching intent, opaque continuations and truth
     'Host retains the query, scope and progress', 'opaque and scoped to this session and tool',
     'reset, expiry or budget eviction', 'unknown or expired searchId, restart with the initial arguments',
     'Complete the requested search coverage before claiming absence or uniqueness',
-    'only complete ranks the entire requested scope; building/incomplete reports progress and coverage',
+    'Semantic search requires a complete, compatible index for the requested pages',
     'Similarity scores are leads, not confidence or proof',
     'enabled scanned-page OCR', 'optional generated image descriptions',
     'auxiliary-vision is a generated interpretation rather than a PDF quotation',

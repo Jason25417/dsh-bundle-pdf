@@ -24,6 +24,7 @@ function fixture() {
       })
     },
   })
+  for (const doc of documents) prefetch.start(doc.sessionId, doc.id)
   const indexing = createPdfIndexing(prefetch, { documents: () => documents, enabled: () => enabled })
   return { prefetch, indexing, documents, operations, disable() { enabled = false; prefetch.refresh(); indexing.changed() },
     async dispose() { indexing.dispose(); await prefetch.dispose() } }
@@ -98,7 +99,8 @@ test('rebuilding a ready PDF schedules fresh work through the same session-filte
     conflict: false, contentVersion: 'v1', sourceDigest: sessionId }))
   const calls: Array<{ sessionId: string; documentId: string; rebuild?: boolean }> = []
   const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'engine' }),
-    async prepare(sessionId, input) { calls.push({ sessionId, ...input }) } })
+    async prepare(sessionId, input) { calls.push({ sessionId, documentId: input.documentId, ...(input.rebuild && { rebuild: true }) }) } })
+  for (const doc of documents) prefetch.start(doc.sessionId, doc.id)
   const indexing = createPdfIndexing(prefetch, { documents: () => documents, enabled: () => true })
   try {
     await turn()

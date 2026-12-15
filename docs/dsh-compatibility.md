@@ -9,17 +9,17 @@
 ```json
 "engines": {
   "node": "^22.19.0 || >=24.0.0",
-  "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+  "dsh": ">=0.3.0-rc.1 <0.4.0-0"
 }
 ```
 
 DSH 的 `evaluatePluginCompatibility` 规则是：**存在 `engines.dsh` 时只检查这一项，忽略 peerDependencies**。因此：
 
-- `0.2.2-rc.1`、`0.2.2-rc.2`、`0.2.2`、`0.2.3` 都会被准入；
-- `0.3.0-*` 和 `0.3.0` 不会（`<0.3.0-0` 排除 0.3 的预发布）；
+- `0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0`、`0.3.1` 都会被准入；
+- `0.4.0-*` 和 `0.4.0` 不会（`<0.4.0-0` 排除 0.4 的预发布）；
 - 不再为每个 DSH 补丁枚举一个精确版本。
 
-peerDependencies 仍然保留给 npm/pnpm 解析，但使用 `^0.2.2-rc.1`，与 `engines.dsh` 同一兼容窗口，而不是精确版本列表。
+peerDependencies 仍然保留给 npm/pnpm 解析，但使用 `^0.3.0-rc.1`，与 `engines.dsh` 同一兼容窗口，而不是精确版本列表。
 
 ## 为什么之前会每次更新都不兼容
 
@@ -33,7 +33,7 @@ DSH 升到 `0.2.2-rc.2` 后，每个 `@deepseek-ai/dsh-*` peer 都不满足，�
 
 ## 开发依赖
 
-`devDependencies` 固定为**当前验证过的 DSH 版本**（当前 `0.2.2-rc.2`），用于类型检查和测试。发布插件不会带上这些依赖；实际运行时由 DSH profile 提供。
+`devDependencies` 固定为**当前验证过的 DSH 版本**（当前 `0.3.0-rc.2`），用于类型检查和测试。发布插件不会带上这些依赖；实际运行时由 DSH profile 提供。
 
 更新 DSH 时：
 
@@ -47,7 +47,7 @@ DSH 升到 `0.2.2-rc.2` 后，每个 `@deepseek-ai/dsh-*` peer 都不满足，�
 
 - `@deepseek-ai/dsh-session` 的 `Session` 类型图很大，插件只观察 `session/disposed` 的 `{ id }`。该事件在 [session-events.ts](https://github.com/dingyiliao/dsh-bundle-pdf/blob/main/src/plugins/reader/session-events.ts) 做**局部结构声明**，避免为了一个事件引入整个 session/agent 类型图，也减少内部类型漂移的影响。
 - DSH 的 `ToolsService`、`DomainFacility`、`Subprocess` 等公开服务继续按类型使用；如果未来出现破坏性变更，类型检查会先失败。
-- `@deepseek-ai/dsh-util-workspace-path` 是唯一运行时直接依赖的 DSH 包；使用 `^0.2.2-rc.1`，不锁定补丁。
+- `@deepseek-ai/dsh-util-workspace-path` 是唯一运行时直接依赖的 DSH 包；使用 `^0.3.0-rc.1`，不锁定补丁。
 
 ## 验证
 
@@ -62,10 +62,10 @@ npm run check:dsh
 - 所有 `@deepseek-ai/dsh-*` peer 范围接受当前运行时；
 - 所有直接 DSH devDependencies 都是同一个运行时版本，防止 rc.1/rc.2 混装。
 
-`npm run check` 已包含 `check:dsh`；`tests/dsh-version-compatibility.test.ts` 用真实 DSH 的 `evaluatePluginCompatibility` 再验证一次准入区间（接受 0.2.x，拒绝 0.3.0）。
+`npm run check` 已包含 `check:dsh`；`tests/dsh-version-compatibility.test.ts` 用真实 DSH 的 `evaluatePluginCompatibility` 再验证一次准入区间（接受 0.3.x，拒绝 0.2.x 与 0.4.0）。
 
 ## 已知限制
 
-- `engines.dsh` 允许未来的 0.2.x 补丁；如果某个补丁实际上改了 API，类型检查/测试会在本地或 CI 先失败，但这需要开发者主动升级 devDependencies 才能看到。CI 固定 dev 版本，不自动追最新。
+- `engines.dsh` 允许未来的 0.3.x 补丁；如果某个补丁实际上改了 API，类型检查/测试会在本地或 CI 先失败，但这需要开发者主动升级 devDependencies 才能看到。CI 固定 dev 版本，不自动追最新。
 - 插件仍依赖 DSH 的若干内部包（tools、storage-domain、subprocess、attachment、settings/sidebar）。这些包的公开导出比内部实现稳定，但不是永久契约；升级时以 `npm run check` 和 E2E 为准。
 - 版本区间不替代行为测试：运行时 API 的破坏性变化仍必须通过升级 devDependencies 后的类型检查和集成测试发现。

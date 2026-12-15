@@ -87,7 +87,7 @@ export function Settings({ t, ...props }: SettingsProps) {
     {snapshot.status === 'ready' && !snapshot.writable && <p role="status" className="dsh-pdf-settings-status">{tr('settings.readOnly')}</p>}
     {editor && <form onSubmit={event => { event.preventDefault(); requestSave() }}
       onChangeCapture={event => {
-        const target = event.target as HTMLInputElement
+        const target = event.target as unknown as HTMLInputElement
         requestSave(target.tagName === 'SELECT' || target.type === 'checkbox')
       }}
       onBlurCapture={event => {

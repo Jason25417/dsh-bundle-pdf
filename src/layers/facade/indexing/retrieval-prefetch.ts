@@ -8,7 +8,6 @@ export interface RetrievalPrefetchDocument extends Pick<OpenWorkingCopyDocument,
 export interface RetrievalPrefetchStatus {
   revision: string
   state: 'idle' | 'running' | 'suspended' | 'disposed'
-  skippedDocuments: number
   failureCode?: string
   documents: Array<{ sessionId: string; id: string; contentVersion: string;
     occurrence: number; state: 'queued' | 'running' | 'ready' | 'failed' | 'cancelled';
@@ -26,6 +25,7 @@ interface Entry {
   bindingId?: string
   started?: boolean
   lastServed?: number
+  indexKey?: string
   boost?: boolean
 }
 interface Running { entry: Entry; controller: AbortController; promise: Promise<void> }
@@ -34,10 +34,10 @@ interface Ports {
   documents(): readonly RetrievalPrefetchDocument[]
   /** A stable saved binding/registration identity, not mutable discovery metadata. */
   selection(document: RetrievalPrefetchDocument): { identity: string; bindingId?: string } | undefined
-  prepare(sessionId: string, input: { documentId: string; rebuild?: boolean; bindingId?: string }, signal: AbortSignal,
+  prepare(sessionId: string, input: { documentId: string; rebuild?: boolean; bindingId?: string; onIndexKey?(key: string): void }, signal: AbortSignal,
     onProgress?: (progress: RetrievalProgress) => void): Promise<void>
   /** A cooperative quantum: false preserves this occurrence and requeues it. */
-  prepareSlice?(sessionId: string, input: { documentId: string; rebuild?: boolean; bindingId?: string }, signal: AbortSignal,
+  prepareSlice?(sessionId: string, input: { documentId: string; rebuild?: boolean; bindingId?: string; onIndexKey?(key: string): void }, signal: AbortSignal,
     onProgress?: (progress: RetrievalProgress) => void, occurrence?: object): Promise<boolean>
   subscribe?(listener: () => void): () => void
   onChange?(status: RetrievalPrefetchStatus): void
@@ -61,19 +61,17 @@ export function createRetrievalPrefetch(ports: Ports) {
   if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > 1024) throw new RangeError('Invalid background indexing document limit')
   const entries = new Map<string, Entry>()
   const listeners = new Set<() => void>()
-  // Most recent explicit requests get room ahead of automatic preparation,
-  // without exceeding the same bounded document directory.
-  const priority = new Set<string>()
+  const deleting = new Map<string, (document: RetrievalPrefetchDocument) => boolean>()
   let running: Running | undefined
   let disposal: Promise<void> | undefined
-  let scheduled = false, suspended = false, disposed = false, skippedDocuments = 0
+  let scheduled = false, suspended = false, disposed = false
   let lastFailure: string | undefined
   let revision = crypto.randomUUID(), occurrence = 0
   let served = 0, priorityBurst = 0
 
   function snapshot(): Omit<RetrievalPrefetchStatus, 'revision'> {
     return { state: disposed ? 'disposed' : suspended ? 'suspended' : running ? 'running' : 'idle',
-      skippedDocuments, ...(lastFailure ? { failureCode: lastFailure } : {}),
+      ...(lastFailure ? { failureCode: lastFailure } : {}),
       documents: [...entries.values()].map(entry => ({ sessionId: entry.document.sessionId, id: entry.document.id,
         contentVersion: entry.document.contentVersion, occurrence: entry.occurrence, state: entry.state,
         ...(entry.progress ? { progress: { ...entry.progress } } : {}),
@@ -110,7 +108,7 @@ export function createRetrievalPrefetch(ports: Ports) {
       try { reconcile() } catch (error) {
         lastFailure = failureCode(error)
         for (const entry of entries.values()) cancelEntry(entry, 'configuration')
-        entries.clear(); priority.clear(); running?.controller.abort()
+        entries.clear(); running?.controller.abort()
         notify()
       }
     })
@@ -129,6 +127,11 @@ export function createRetrievalPrefetch(ports: Ports) {
     task.promise = Promise.resolve().then(async () => {
       controller.signal.throwIfAborted()
       const input = { documentId: entry.document.id,
+        onIndexKey(key: string) {
+          controller.signal.throwIfAborted()
+          if (deleting.has(JSON.stringify([entry.document.path, key]))) fail('pdf/retrieval-busy', 'This PDF index is being deleted.')
+          entry.indexKey = key
+        },
         ...(entry.bindingId ? { bindingId: entry.bindingId } : {}),
         ...(entry.rebuild ? { rebuild: true } : {}) }
       const progress = (progress: RetrievalProgress) => {
@@ -171,25 +174,13 @@ export function createRetrievalPrefetch(ports: Ports) {
     notify()
   }
   function reconcile(): void {
-    const desired = new Map<string, Pick<Entry, 'document' | 'signature' | 'selectionIdentity' | 'bindingId'>>()
-    let skipped = 0
     const owned = new Map(ports.documents().map(document => [documentKey(document), document]))
-    {
-      const available = new Map([...owned].filter(([, document]) => !document.conflict))
-      for (const key of priority) if (!available.has(key)) priority.delete(key)
-      const ordered = new Set([...priority].reverse().concat([...available.keys()]))
-      for (const key of ordered) {
-        const document = available.get(key)!
-        const selection = ports.selection(document)
-        if (!selection) continue
-        if (desired.size >= maximum) { skipped++; continue }
-        desired.set(key, { document: { ...document }, signature: signatureFor(selection.identity, document), selectionIdentity: selection.identity,
-          ...(selection.bindingId ? { bindingId: selection.bindingId } : {}) })
-      }
-    }
-    skippedDocuments = skipped; lastFailure = undefined
+    lastFailure = undefined
     for (const [key, entry] of entries) {
-      const next = desired.get(key)
+      const document = owned.get(key)
+      const selection = document && !document.conflict ? ports.selection(document) : undefined
+      const next = document && selection ? { document, signature: signatureFor(selection.identity, document),
+        selectionIdentity: selection.identity } : undefined
       if (next?.signature === entry.signature) continue
       // A completed index depends on verified page content and the current engine binding. Only
       // in-flight work is bound to the exact saved bytes it started reading.
@@ -204,18 +195,12 @@ export function createRetrievalPrefetch(ports: Ports) {
       entries.delete(key)
       if (running?.entry === entry) running.controller.abort()
     }
-    for (const [key, value] of desired) {
-      if (!entries.has(key)) {
-        const entry: Entry = { ...value, occurrence: ++occurrence, state: 'queued' }
-        entries.set(key, entry); diagnostic(entry, 'queued')
-      }
-    }
     if (!running) {
-      const queued = [...desired.keys()].map(key => entries.get(key)!).filter(entry => entry.state === 'queued')
-      const boosted = queued.find(entry => entry.boost)
+      const queued = [...entries.values()].filter(entry => entry.state === 'queued')
+      const boosted = queued.findLast(entry => entry.boost)
       // Explicit requests receive a bounded fast lane, then oldest-turn work
       // runs. A stream of clicks cannot starve previously admitted documents.
-      const fast = boosted && priorityBurst < 2
+      const fast = boosted && queued.length > 1 && priorityBurst < 2
       const next = fast ? boosted : queued.sort((a, b) => (a.lastServed ?? 0) - (b.lastServed ?? 0))[0]
       if (fast) priorityBurst++; else priorityBurst = 0
       if (next) { run(next); return }
@@ -233,6 +218,7 @@ export function createRetrievalPrefetch(ports: Ports) {
     const document = ownedDocument(sessionId, id)
     if (suspended) fail('pdf/retrieval-busy', 'PDF indexes are being reset. Retry shortly.')
     if (document.conflict) fail('pdf/stale-reader', 'Resolve the PDF source conflict before indexing.')
+    if ([...deleting.values()].some(matches => matches(document))) fail('pdf/retrieval-busy', 'This PDF index is being deleted.')
     const key = documentKey(document), previous = entries.get(key)
     if (resume && (!previous || previous.state === 'ready')) {
       fail('pdf/index-resume-unavailable', 'There is no interrupted PDF indexing task to resume. Start an index update instead.')
@@ -253,11 +239,14 @@ export function createRetrievalPrefetch(ports: Ports) {
     if (previous?.signature === signature && (rebuild
       ? previous.rebuild && ['queued', 'running'].includes(previous.state)
       : ['queued', 'running', 'ready'].includes(previous.state))) {
-      if (previous.state === 'queued') { previous.boost = true; priority.delete(key); priority.add(key); reconcile() }
+      if (previous.state === 'queued') { previous.boost = true; reconcile() }
       return
     }
-    priority.delete(key); priority.add(key)
-    if (priority.size > maximum) priority.delete(priority.values().next().value!)
+    if (!previous && entries.size >= maximum) {
+      const finished = [...entries].find(([, value]) => value.state !== 'queued' && value.state !== 'running')
+      if (!finished) return fail('pdf/retrieval-busy', 'The PDF indexing queue is full. Retry after a task finishes.')
+      entries.delete(finished[0])
+    }
     if (previous) cancelEntry(previous, 'replaced')
     const interrupted = resume ? previous : undefined
     const restoredProgress: RetrievalProgress | undefined = interrupted?.progress ? { ...interrupted.progress, phase: 'restoring',
@@ -298,11 +287,32 @@ export function createRetrievalPrefetch(ports: Ports) {
       if (running?.entry === entry) running.controller.abort()
       notify()
     },
+    async beginDelete(document: RetrievalPrefetchDocument, indexKey: string, current: boolean): Promise<() => void> {
+      const deletion = JSON.stringify([document.path, indexKey])
+      if (deleting.has(deletion)) fail('pdf/retrieval-busy', 'This PDF index is already being deleted.')
+      const matches = (owner: RetrievalPrefetchDocument) => current && owner.path === document.path
+        && (owner.indexContentDigest ?? owner.sourceDigest) === (document.indexContentDigest ?? document.sourceDigest)
+      deleting.set(deletion, matches)
+      const targeted = (entry: Entry) => entry.document.path === document.path
+        && (entry.indexKey === undefined ? matches(entry.document) : entry.indexKey === indexKey)
+      for (const [key, entry] of entries) {
+        if (!targeted(entry)) continue
+        cancelEntry(entry, 'user')
+        entries.delete(key)
+      }
+      const active = running
+      if (active && targeted(active.entry)) {
+        active.controller.abort()
+        await active.promise
+      }
+      notify()
+      return () => { deleting.delete(deletion); refresh() }
+    },
     async suspend(): Promise<void> {
       if (disposed) return
       suspended = true
       for (const entry of entries.values()) cancelEntry(entry, 'suspended')
-      entries.clear(); priority.clear(); skippedDocuments = 0
+      entries.clear()
       const active = running
       active?.controller.abort()
       notify()
@@ -316,7 +326,7 @@ export function createRetrievalPrefetch(ports: Ports) {
       if (disposal) return disposal
       disposed = true
       for (const entry of entries.values()) cancelEntry(entry, 'disposed')
-      entries.clear(); priority.clear(); skippedDocuments = 0
+      entries.clear()
       const active = running
       let failure: { error: unknown } | undefined
       // Even a faulty subscription disposer cannot bypass the operation drain.

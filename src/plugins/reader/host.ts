@@ -60,10 +60,7 @@ interface CredentialResolver {
   resolve(reference: string): Promise<{ value: string } | undefined>
 }
 interface HostContext extends Omit<TransportContext, 'connection'>, LocalContext, TranslationHostContext {
-  sessionController: TransportContext['sessionController'] & TranslationHostContext['sessionController'] & {
-    canOpenWorkspacePath?(): boolean
-    openWorkspacePath?(request: { path: string }, signal: AbortSignal): Promise<unknown>
-  }
+  sessionController: TransportContext['sessionController'] & TranslationHostContext['sessionController']
   pdfNative: PdfNativeService
   tools: Context['tools']
   reflect: Context['reflect']
@@ -186,16 +183,16 @@ export async function apply(
   })
   const stopIndexPolicies = retrieval.subscribe(() => { prefetch.refresh(); indexing.changed() })
   const stopIndexingDocuments = workspaces.onDocumentsChanged(() => { retrieval.refresh(); indexing.changed() })
-  const stopPrefetchEngines = embeddings.subscribe(() => { prefetch.refresh(); indexing.changed() })
+  const stopPrefetchEngines = embeddings.subscribe(() => { prefetch.refresh(); indexing.inventoryChanged() })
   const stopPrefetchConfig = ctx.on?.('loader/volatile-update', paths => {
     if (paths.some(path => ['embeddingEngine', 'engineConfigurations', 'ocrEngine', 'imageEngine', 'indexScanPages', 'indexImageDescriptions'].includes(String(path[0])))) {
-      retrieval.refresh(); prefetch.refresh(); indexing.changed()
+      retrieval.refresh(); prefetch.refresh(); indexing.inventoryChanged()
     }
   })
   const engineCatalog = new EngineCatalog()
   const stopTranslations = engineCatalog.attach('translation', translations.registry)
   const stopEmbeddings = engineCatalog.attach('embedding', embeddings)
-  const stopContentEngines = engineCatalog.subscribe(() => { prefetch.refresh(); indexing.changed() })
+  const stopContentEngines = engineCatalog.subscribe(() => { prefetch.refresh(); indexing.inventoryChanged() })
   // The image-understanding plugin may start before or after this reader.
   // Resolve the current agent and attachment store for each request, not at
   // plugin startup, so neither mounting order nor an old Session grants access.
@@ -304,7 +301,8 @@ export async function apply(
         return result
       }), { endpoint: 'pdf.indexing', maxRequestBytes: 4096 }))
       const diagnosticRoute = createIndexingDiagnosticRoute({ diagnostics: indexingDiagnostics,
-        directory: indexingLog.directory, documents: workspaces.listOpenDocuments, flush: indexingLog.flush, desktop: ctx.sessionController,
+        directory: indexingLog.directory, documents: workspaces.listOpenDocuments, flush: indexingLog.flush,
+        desktop: () => ctx.get('desktopFiles') as { canOpen?(): boolean; open?(request: { path: string }, signal: AbortSignal): Promise<unknown> } | undefined,
         async authorize(sessionId, signal) {
           const current = await ctx.sessionController.resolveAgent(sessionId)
           signal.throwIfAborted()
@@ -336,7 +334,7 @@ export async function apply(
         return engineCatalog.wait(revision, signal)
       }, 'pdf.engines')))
       disposers.push(ctx.connection.fetch.register(createPdfInfoRoute(
-        createPdfModelOptions(ctx.sessionController as PdfModelOptionsController, () => ctx.get('llm'), transportLifetime.signal),
+        createPdfModelOptions(() => ctx.get('modelController') as PdfModelOptionsController | undefined, () => ctx.get('llm'), transportLifetime.signal),
         PDF_MODEL_OPTIONS_METHOD, { code: 'pdf/model-options-unavailable', message: 'Model choices are unavailable. Please retry.' })))
       disposers.push(ctx.connection.fetch.register(createPdfInfoRoute(async (payload, signal) => {
         if (payload !== undefined && payload !== null && typeof payload !== 'object') throw new Error('Invalid request')
@@ -352,6 +350,7 @@ export async function apply(
         // Retrieval owns its lifetime and drains it before storage is disposed.
         await prefetch.suspend()
         await retrieval.rebuild()
+        indexing.inventoryChanged()
         prefetch.resume()
         active.throwIfAborted()
         return { status: 'invalidated' as const }

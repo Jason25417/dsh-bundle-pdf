@@ -9,15 +9,19 @@ function fixture() {
   const diagnostics = createIndexingDiagnostics({ log: { directory: '/test/pdf-logs', append() {}, failureCode: () => undefined } })
   diagnostics.record({ ...base, event: 'started' })
   diagnostics.record({ ...base, event: 'failed', error: Object.assign(new Error('private'), { code: 'ECONNRESET' }) })
+  const desktop: { canOpen?: () => boolean; open?: (request: { path: string }, signal: AbortSignal) => Promise<void> } = {
+    canOpen: () => true,
+    async open(request: { path: string }, signal: AbortSignal) {
+      signal.throwIfAborted(); calls.push(request.path)
+    },
+  }
   const ports = {
     diagnostics, directory: '/test/pdf-logs', documents: () => [{ sessionId: 'owner', id: 'document' }],
     flush: async () => { calls.push('flush') },
     authorize: async () => { calls.push('authorize') },
-    desktop: { canOpenWorkspacePath: () => true, async openWorkspacePath(request: { path: string }, signal: AbortSignal) {
-      signal.throwIfAborted(); calls.push(request.path)
-    } },
+    desktop: () => desktop,
   }
-  return { ports, calls, dispatch: createIndexingDiagnosticRoute(ports) }
+  return { ports, desktop, calls, dispatch: createIndexingDiagnosticRoute(ports) }
 }
 test('diagnostics copy one authorized occurrence and open only the fixed Host directory after flushing', async () => {
   const f = fixture(), signal = new AbortController().signal
@@ -39,10 +43,10 @@ test('diagnostic routes reject foreign, closed, expired and injected-path reques
 })
 test('Web deployments can copy diagnostics without a native opener', async () => {
   const f = fixture(), signal = new AbortController().signal
-  const dispatch = createIndexingDiagnosticRoute({ ...f.ports, desktop: {} })
+  const dispatch = createIndexingDiagnosticRoute({ ...f.ports, desktop: () => undefined })
   assert.equal((await dispatch('owner', { ...base, action: 'report' }, signal)).canOpen, false)
   await assert.rejects(dispatch('owner', { ...base, action: 'open' }, signal), { code: 'pdf/log-directory-unavailable' })
-  f.ports.desktop.canOpenWorkspacePath = () => false
+  f.desktop.canOpen = () => false
   await assert.rejects(f.dispatch('owner', { ...base, action: 'open' }, signal), { code: 'pdf/log-directory-unavailable' })
 })
 test('an older evicted attempt can still open the persistent log directory', async () => {
@@ -65,8 +69,8 @@ test('abort and Session retirement during flush cannot open the directory or pub
 })
 test('opener failures propagate and an abort after the native handoff suppresses the result', async () => {
   const f = fixture(), controller = new AbortController()
-  f.ports.desktop.openWorkspacePath = async () => { throw new Error('desktop refused') }
+  f.desktop.open = async () => { throw new Error('desktop refused') }
   await assert.rejects(f.dispatch('owner', { ...base, action: 'open' }, controller.signal), /desktop refused/)
-  f.ports.desktop.openWorkspacePath = async () => { controller.abort(new Error('closed after handoff')) }
+  f.desktop.open = async () => { controller.abort(new Error('closed after handoff')) }
   await assert.rejects(f.dispatch('owner', { ...base, action: 'open' }, controller.signal), /closed after handoff/)
 })

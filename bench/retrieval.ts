@@ -237,10 +237,11 @@ try {
     cache: { get: async key => structuredClone(cache.get(key)), set: async (key, value) => { cache.set(key, structuredClone(value)) } },
   }
   let service = createRetrievalService(ports)
-  async function serviceQuery() {
+  async function serviceQuery(prepare = false) {
     const input: RetrievalInput = { documentId: 'synthetic-document', query: retrievalQueries[0]!.query,
       mode: binding ? 'hybrid' : 'lexical', topK: 5 }
     const before = { ...counters }
+    if (prepare && binding) await service.prepare('synthetic-session', { documentId: input.documentId })
     let calls = 1
     let result = await service.search('synthetic-session', input)
     while (result.status !== 'complete' && result.nextCursor && calls < 30) {
@@ -253,7 +254,7 @@ try {
   }
   let serviceCache: unknown
   try {
-    const first = await measure(serviceQuery)
+    const first = await measure(() => serviceQuery(true))
     const second = await measure(serviceQuery)
     await service.dispose()
     service = createRetrievalService(ports)

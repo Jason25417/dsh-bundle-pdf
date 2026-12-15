@@ -72,6 +72,7 @@ test('short-page semantic evidence highlights only the matched wrapped paragraph
     const run = (name: string, input: unknown) => tools.get(name)!.execute(input, { agent, signal })
     try {
       const opened = await run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
+      await retrieval.prepare(sessionId, { documentId: opened.documentId }, signal)
       const related = await run('pdf_semantic_search', { documentId: opened.documentId,
         query: '为什么练习题都能做对，换一批题就不行了？', topK: 1 }) as {
         status: string; effectiveMode: string; revision: number

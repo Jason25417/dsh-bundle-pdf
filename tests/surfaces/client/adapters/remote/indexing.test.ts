@@ -382,3 +382,23 @@ for (const ending of ['dispose', 'lifetime'] as const) test(`indexing ${ending} 
     assert.equal(requests, 1, 'unloaded adapters cannot create another Host operation')
   } finally { api.dispose(); lifetime.abort() }
 })
+
+test('disk inventory stays scoped to the requested PDF and outside shared task snapshots', async () => {
+  const lifetime = new AbortController(), requests: unknown[] = []
+  const indexId = 'a'.repeat(64)
+  const inventory = { indexes: [{ id: indexId, model: 'Local model', fromPage: 1, toPage: 8,
+    policy: { indexScanPages: true, indexImageDescriptions: false }, state: 'reusable' as const, reason: 'ready' as const }] }
+  const api = createPdfIndexingApi({ rpc: { async call(_path, method, input) {
+    assert.equal(method, 'pdf.indexing')
+    requests.push(input)
+    return ok({ ...snapshot('running'), inventory: (input as { action: string }).action === 'delete' ? { indexes: [] } : inventory })
+  } } }, lifetime.signal)
+  try {
+    const before = api.getSnapshot('session')
+    assert.deepEqual(await api.inspect('session', 'doc', lifetime.signal), inventory)
+    assert.deepEqual(await api.deleteIndex('session', 'doc', indexId, lifetime.signal), { indexes: [] })
+    assert.deepEqual(requests, [{ action: 'inspect', sessionId: 'session', documentId: 'doc' },
+      { action: 'delete', sessionId: 'session', documentId: 'doc', indexId }])
+    assert.equal(api.getSnapshot('session'), before)
+  } finally { api.dispose() }
+})

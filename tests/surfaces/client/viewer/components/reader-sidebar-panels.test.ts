@@ -1,3 +1,5 @@
+import { DocumentIndexPanel } from '../../../../../src/surfaces/client/indexing/DocumentIndexPanel.tsx'
+import type { ReaderIndexingControl } from '../../../../../src/surfaces/client/viewer/controllers/use-reader-indexing.tsx'
 import { createDom } from '../../../../support/dom.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -46,7 +48,7 @@ function options(): ReaderSidebarPanelsOptions {
       close() {}, reset() {} },
     async rememberTargetLanguage() { return true }, translationEngine: 'dsh-model',
     translationRegistry: { list: () => [] } as unknown as ReaderSidebarPanelsOptions['translationRegistry'],
-    t: key => key,
+    t: key => key === 'reader.indexing.pageRange' ? 'Page {range}' : key,
   }
 }
 
@@ -199,14 +201,22 @@ test('search results and form route user actions to the Reader controllers', asy
   })
 })
 
-test('semantic index commands belong to search and do not submit a keyword search', async () => {
+function panelsWithIndex(options: ReaderSidebarPanelsOptions & { indexing: ReaderIndexingControl }) {
+  return readerSidebarPanels({ ...options, indexPanel: React.createElement(DocumentIndexPanel, {
+    key: options.indexing.cache?.identity, control: options.indexing, active: options.activeSection !== null, t: options.t,
+  }) })
+}
+
+test('semantic index commands belong to Index and do not submit a keyword search', async () => {
   await withPanel(async ({ container, render }) => {
     const calls: string[] = []
     const base = options()
     const indexing = { label: 'Index PDF', statusLabel: 'Not indexed', enabled: true, disabled: false,
       onStart: () => { calls.push('index') } }
     const props = { ...base, indexing, search: { ...base.search, async run() { calls.push('search') } } }
-    await render(readerSidebarPanels(props).search)
+    await render(panelsWithIndex(props).search)
+    assert.equal(container.querySelector('.dsh-pdf-index-settings'), null)
+    await render(panelsWithIndex(props).index)
     const section = () => container.querySelector<HTMLElement>('[aria-label="reader.indexing.title"]')!
     const button = section().querySelector<HTMLButtonElement>('button')!
     assert.equal(button.type, 'button')
@@ -215,19 +225,139 @@ test('semantic index commands belong to search and do not submit a keyword searc
     await act(async () => { button.click() })
     assert.deepEqual(calls, ['index'])
 
-    await render(readerSidebarPanels({ ...props, indexing: { ...indexing, label: 'Rebuild index', statusLabel: 'Index ready' } }).search)
+    await render(panelsWithIndex({ ...props, indexing: { ...indexing, label: 'Rebuild index', statusLabel: 'Index ready' } }).index)
     assert.equal(section().querySelector('button')?.textContent, 'Rebuild index')
     assert.match(section().textContent ?? '', /Index ready/)
-    await render(readerSidebarPanels({ ...props, indexing: { ...indexing, disabled: true, statusLabel: 'Indexing PDF…' } }).search)
+    await render(panelsWithIndex({ ...props, indexing: { ...indexing, disabled: true, statusLabel: 'Indexing PDF…' } }).index)
     assert.equal(section().querySelector('button')?.disabled, true)
     await act(async () => { section().querySelector<HTMLButtonElement>('button')!.click() })
     assert.deepEqual(calls, ['index'])
 
-    await render(readerSidebarPanels({ ...props, indexing: { ...indexing, enabled: false, disabled: true,
-      statusLabel: 'Enable semantic search in PDF settings first' } }).search)
+    await render(panelsWithIndex({ ...props, indexing: { ...indexing, enabled: false, disabled: true,
+      statusLabel: 'Enable semantic search in PDF settings first' } }).index)
     assert.equal(section().querySelector('button'), null, 'unconfigured engines do not get an unusable command')
     assert.match(section().textContent ?? '', /Enable semantic search/)
     await render(readerSidebarPanels(base).search)
-    assert.equal(container.querySelector('.dsh-pdf-search-indexing'), null)
+    assert.equal(container.querySelector('.dsh-pdf-index-settings'), null)
+  })
+})
+
+test('index inventory follows the visible PDF, ignores stale reads and only deletes a confirmed row', async () => {
+  await withPanel(async ({ container, render }) => {
+    const rows = [
+      { id: 'a'.repeat(64), model: 'Embedding A', fromPage: 1, toPage: 4, state: 'reusable' as const, reason: 'ready' as const,
+        policy: { indexScanPages: false, indexImageDescriptions: true } },
+      { id: 'b'.repeat(64), model: 'Embedding B', fromPage: 2, toPage: 3, state: 'incompatible' as const, reason: 'model-changed' as const,
+        policy: { indexScanPages: true, indexImageDescriptions: false } },
+    ]
+    const base = options()
+    const reads: AbortSignal[] = [], removed: string[] = []
+    let resolveOld!: (value: { indexes: typeof rows }) => void
+    const indexing = { enabled: false, disabled: true, label: '', statusLabel: '', onStart() { assert.fail('implicit build') },
+      cache: { identity: 'A', revision: '1',
+        inspect(signal: AbortSignal) { reads.push(signal); return new Promise<{ indexes: typeof rows }>(r => { resolveOld = r }) },
+        async remove(id: string) { removed.push(id); return { indexes: rows.filter(row => !removed.includes(row.id)) } },
+      } }
+    const panel = (index: typeof indexing, active: ReaderSidebarPanelsOptions['activeSection']) =>
+      panelsWithIndex({ ...base, activeSection: active, indexing: index }).index
+    await render(panel(indexing, null))
+    assert.equal(reads.length, 0)
+    await render(panel(indexing, 'index'))
+    assert.equal(reads.length, 1)
+    assert.match(container.textContent!, /reader.indexing.checking/)
+    const newer = { ...indexing, cache: { ...indexing.cache, identity: 'B', async inspect(signal: AbortSignal) {
+      reads.push(signal); return { indexes: rows.filter(row => !removed.includes(row.id)) }
+    } } }
+    await render(panel(newer, 'index'))
+    assert.equal(reads[0]!.aborted, true)
+    await act(async () => { resolveOld({ indexes: [] }) })
+    const row = () => container.querySelectorAll('li')[1]!
+    assert.match(row().textContent!, /incompatible.*Embedding B.*Page 2–3.*reader.indexing.scanShort.*model-changed/)
+    assert.equal(row().querySelector('.dsh-pdf-index-delete')!.getAttribute('aria-label'), 'reader.indexing.delete')
+    assert.equal(container.querySelectorAll('li').length, 2)
+    await act(async () => { row().querySelector('button')!.click() })
+    assert.deepEqual(removed, [])
+    await render(panel({ ...newer, cache: { ...newer.cache, revision: '2' } }, 'index'))
+    assert.ok(row().querySelector('[role="group"]'), 'refreshing the same cached row preserves its confirmation')
+    await act(async () => { row().querySelector<HTMLButtonElement>('[role="group"] button')!.click() })
+    assert.deepEqual(removed, [])
+    await act(async () => { row().querySelector('button')!.click() })
+    await act(async () => { row().querySelectorAll<HTMLButtonElement>('[role="group"] button')[1]!.click() })
+    assert.deepEqual(removed, [rows[1]!.id])
+    assert.equal(container.querySelectorAll('li').length, 1)
+    assert.match(container.querySelector('li')!.textContent!, /reader.indexing.state.reusable.*Embedding A/)
+    assert.doesNotMatch(container.querySelector('li')!.textContent!, /reader.indexing.reason.ready/)
+  })
+})
+
+test('a saved unfinished index can be continued after restart and offline inspection hides work commands', async () => {
+  await withPanel(async ({ container, render }) => {
+    const optionsForPanel = options()
+    const id = 'c'.repeat(64)
+    let starts = 0, rebuilds = 0
+    const row = { id, model: 'Saved model', fromPage: 1, toPage: 8,
+      policy: { indexScanPages: true, indexImageDescriptions: false }, state: 'incomplete' as const, reason: 'incomplete' as const }
+    const control: ReaderIndexingControl = { enabled: true, disabled: false, label: 'reader.indexing.start', statusLabel: 'reader.indexing.start',
+      onStart() { starts++ }, onRebuild() { rebuilds++ }, cache: { identity: 'doc', revision: 'online',
+        async inspect() { return { indexes: [row], currentKey: id } }, async remove() { throw Error('unused') } } }
+    await render(panelsWithIndex({ ...optionsForPanel, indexing: control }).index)
+    const primary = container.querySelector<HTMLButtonElement>('.dsh-pdf-index-primary-action')!
+    assert.equal(primary.textContent, 'reader.indexing.resume')
+    assert.equal(starts, 0)
+    await act(async () => primary.click())
+    assert.equal(starts, 1)
+    await render(panelsWithIndex({ ...optionsForPanel, indexing: { ...control, taskState: 'ready', cache: { ...control.cache!, revision: 'damaged',
+      async inspect() { return { indexes: [{ ...row, state: 'damaged', reason: 'damaged' }], currentKey: id } } } } }).index)
+    assert.equal(primary.textContent, 'reader.indexing.rebuild')
+    assert.equal(rebuilds, 0)
+    await act(async () => primary.click())
+    assert.equal(rebuilds, 1)
+    assert.equal(starts, 1)
+    await render(panelsWithIndex({ ...optionsForPanel, indexing: { ...control, cache: { ...control.cache!, revision: 'offline',
+      async inspect() { return { indexes: [{ ...row, state: 'unavailable', reason: 'engine-unavailable' }],
+        currentKey: id, unavailableReason: 'engine-unavailable' } } } } }).index)
+    assert.equal(container.querySelector('.dsh-pdf-index-primary-action'), null)
+    assert.match(container.textContent!, /reader.indexing.reason.engine-unavailable/)
+    assert.ok(container.querySelector('li button[aria-label="reader.indexing.delete"]'))
+  })
+})
+
+test('inventory failures preserve a retry path and hiding the PDF aborts its pending deletion', async () => {
+  await withPanel(async ({ container, render }) => {
+    let reads = 0, removes = 0, pending!: AbortSignal, finish!: () => void
+    const row = { id: 'd'.repeat(64), model: 'Saved model', fromPage: 2, toPage: 2,
+      policy: { indexScanPages: false, indexImageDescriptions: false }, state: 'reusable' as const, reason: 'ready' as const }
+    const control: ReaderIndexingControl = { enabled: true, disabled: false, label: '', statusLabel: '',
+      onStart() { assert.fail('checking an index must not start work') },
+      cache: { identity: 'doc', revision: '1',
+        async inspect() { if (++reads === 1) throw new Error('unreadable'); return { indexes: [row] } },
+        async remove(_id, signal) {
+          if (++removes === 1) throw new Error('disk unavailable')
+          pending = signal
+          await new Promise<void>(resolve => { finish = resolve })
+          return { indexes: [] }
+        },
+      } }
+    const panel = (activeSection: ReaderSidebarPanelsOptions['activeSection']) =>
+      panelsWithIndex({ ...options(), activeSection, indexing: control }).index
+    const click = async (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click() })
+    await render(panel('index'))
+    assert.match(container.querySelector('[role="alert"]')!.textContent!, /inspectFailed/)
+    await click('.dsh-pdf-index-inventory-heading button')
+    assert.match(container.querySelector('li')!.textContent!, /Saved model.*Page 2/)
+    await click('li > button')
+    await click('li [role="group"] button:last-child')
+    assert.match(container.querySelector('[role="alert"]')!.textContent!, /deleteFailed/)
+    assert.ok(container.querySelector('li'))
+    await click('li > button')
+    await click('li [role="group"] button:last-child')
+    assert.equal(pending.aborted, false)
+    await render(panel(null))
+    assert.equal(pending.aborted, true)
+    await act(async () => { finish() })
+    await render(panel('index'))
+    assert.equal(reads, 3)
+    assert.equal(container.querySelector('[role="alert"]'), null)
+    assert.equal(container.querySelectorAll('li').length, 1)
   })
 })

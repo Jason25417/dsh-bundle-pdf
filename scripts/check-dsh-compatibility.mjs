@@ -12,7 +12,7 @@ const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'))
 const runtime = require('@deepseek-ai/dsh-app-boot/package.json').version
 
 assert.deepEqual(lock.packages[''].engines, manifest.engines, 'package-lock engines must match package.json')
-assert.equal(manifest.engines?.dsh, '>=0.2.2-rc.1 <0.3.0-0', 'unexpected DSH admission window')
+assert.equal(manifest.engines?.dsh, '>=0.3.0-rc.1 <0.4.0-0', 'unexpected DSH admission window')
 assert.ok(semver.satisfies(runtime, manifest.engines.dsh, { includePrerelease: true }),
   `installed DSH ${runtime} is outside ${manifest.engines.dsh}`)
 assert.deepEqual(lock.packages[''].peerDependencies, manifest.peerDependencies, 'peerDependencies drifted from lock')

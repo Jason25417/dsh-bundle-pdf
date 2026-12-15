@@ -62,13 +62,13 @@ jobs:
         with:
           repository: deepseek-ai/deepseek-harness
           # Keep the adjacent test host reproducible and inside the plugin's
-          # engines.dsh window. This is DSH 0.2.2-rc.2, the version used for
+          # engines.dsh window. This is DSH 0.3.0-rc.2, the version used for
           # the local integration and coverage runs.
-          ref: ddac96760b6edf8fa0fe17cbdcf0b512f4c12b2c
+          ref: 5cbf6b8d614020bb10f4c1343b0f26c61a40767f
           path: deepseek-harness
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.7.0
+          node-version: 26
       - name: Prepare pinned DSH test host
         working-directory: deepseek-harness
         run: |
@@ -97,7 +97,7 @@ jobs:
         run: npx playwright install --with-deps chromium
       - uses: actions/setup-node@v4
         with:
-          node-version: 26.7.0
+          node-version: 26
       - name: Browser interaction tests
         working-directory: dsh-plugin-pdf
         env:

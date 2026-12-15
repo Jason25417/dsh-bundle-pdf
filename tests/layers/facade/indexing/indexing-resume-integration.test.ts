@@ -186,6 +186,7 @@ function assertNoRepeatedCompletedWork(state: Awaited<ReturnType<typeof fixture>
 test('one retry visits later failed OCR pages across scheduler slices and retains successful work', { timeout: 10_000 }, async t => {
   const f = await fixture(t, { failOcr: [2, 3] })
   try {
+    await f.dispatch('start')
     await f.waitFor(() => f.task()?.state === 'failed', 'initial indexing did not report incomplete OCR')
     assert.equal(f.task()!.progress!.indexedPages, 1, 'empty scanned pages have no usable content until OCR succeeds')
     assert.equal(f.task()!.progress!.failedPages, 2)
@@ -214,6 +215,7 @@ test('resume authorization rejects another Session before touching the real task
   const f = await fixture(t)
   const pending = pause(); f.state.embedPause = pending
   try {
+    await f.dispatch('start')
     await pending.started
     await f.dispatch('cancel')
     await f.waitFor(() => f.host.prefetch.status().state === 'idle', 'cancel did not drain')
@@ -228,5 +230,69 @@ test('resume authorization rejects another Session before touching the real task
     await f.dispatch('resume')
     await f.waitFor(() => f.task()?.state === 'ready', 'the authorized caller could not resume its task')
     assertNoRepeatedCompletedWork(f.state)
+  } finally { await f.dispose() }
+})
+
+test('a second Session can delete an index while it is building and queued, without reviving either task', { timeout: 10_000 }, async t => {
+  const f = await fixture(t)
+  f.documents.push({ ...f.documents[0]!, sessionId: 'b', id: 'doc-b' })
+  const inspect = async (session: string) => (await f.host.indexing.dispatch(session, {
+    action: 'inspect', sessionId: session, documentId: `doc-${session}`,
+  }, signal)).inventory!
+  const remove = (indexId: string) => f.host.indexing.dispatch('b', {
+    action: 'delete', sessionId: 'b', documentId: 'doc-b', indexId,
+  }, signal)
+  const query = (session: string) => f.host.indexes.search(session, {
+    documentId: `doc-${session}`, query: 'reliable', mode: 'semantic',
+  }, signal)
+  try {
+    const pending = pause()
+    f.state.embedPause = pending
+    await f.dispatch('start')
+    await pending.started
+    await f.host.indexing.dispatch('b', { action: 'start', sessionId: 'b', documentId: 'doc-b' }, signal)
+    const rows = (await inspect('b')).indexes
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]!.state, 'incomplete')
+    const deleted = await remove(rows[0]!.id)
+    assert.deepEqual(deleted.inventory!.indexes, [])
+    assert.deepEqual(f.host.indexing.snapshot('a').tasks, [])
+    assert.deepEqual(f.host.indexing.snapshot('b').tasks, [])
+    const attempts = [...f.state.attemptedEmbeddings]
+    await f.restart()
+    for (const session of ['a', 'b']) {
+      assert.deepEqual((await inspect(session)).indexes, [])
+      await assert.rejects(query(session), { code: 'pdf/index-not-ready' })
+    }
+    assert.deepEqual(f.state.attemptedEmbeddings, attempts)
+
+    await f.dispatch('start')
+    await f.waitFor(() => f.task()?.state === 'ready', 'explicit build after deletion')
+    assert.equal((await query('b')).status, 'complete')
+    // On restart neither session has an in-memory task. Removing the idle disk
+    // entry must still wake the other open reader's index-directory long poll.
+    await f.restart()
+    const before = f.host.indexing.snapshot('a')
+    const changed = f.host.indexing.dispatch('a', { action: 'status', sessionId: 'a', revision: before.revision }, signal)
+    const ready = (await inspect('a')).indexes[0]!
+    assert.equal(ready.state, 'reusable')
+    await remove(ready.id)
+    assert.notEqual((await changed).documents![0]!.cacheRevision, before.documents![0]!.cacheRevision)
+    assert.deepEqual((await inspect('a')).indexes, [])
+    await assert.rejects(query('a'), { code: 'pdf/index-not-ready' })
+  } finally { await f.dispose() }
+})
+
+test('manual rebuild publishes a new generation and reports completion to the reader', { timeout: 10_000 }, async t => {
+  const f = await fixture(t)
+  const query = () => f.host.indexes.search('a', { documentId: 'doc-a', query: 'chapter', mode: 'semantic' }, signal)
+  try {
+    await f.dispatch('start')
+    await f.waitFor(() => f.task()?.state === 'ready', 'initial build')
+    const original = await query()
+    const occurrence = f.task()!.occurrence
+    await f.dispatch('rebuild')
+    await f.waitFor(() => f.task()?.state === 'ready' && f.task()!.occurrence > occurrence, 'rebuilt task completion')
+    assert.notEqual((await query()).indexGeneration, original.indexGeneration)
   } finally { await f.dispose() }
 })

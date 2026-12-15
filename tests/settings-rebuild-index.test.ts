@@ -73,7 +73,7 @@ test('index rebuild settings show progress and recovery, fence duplicates, and c
     assert.equal(button('正在清除索引缓存…').disabled, true)
     assert.equal(container.querySelector<HTMLInputElement>('input[id$="-historyCapacity"]')!.disabled, true)
     await act(async () => { finish() })
-    assert.match(container.textContent ?? '', /索引缓存已清除，将在后台或下次检索时重建/)
+    assert.match(container.textContent ?? '', /索引缓存已清除。/)
     assert.equal(button('清除全部索引缓存').disabled, false)
 
     perform = async () => { throw new Error('Host unavailable') }

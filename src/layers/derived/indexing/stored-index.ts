@@ -93,7 +93,9 @@ async function loadSplitVectors(cache: RetrievalCache, header: StoredIndexPageHe
 }
 
 export async function readIndexHead(cache: RetrievalCache, key: string): Promise<StoredIndexHead | undefined> {
-  const value = await cache.get(storedIndexHeadKey(key))
+  return parseIndexHead(await cache.get(storedIndexHeadKey(key)), key)
+}
+export function parseIndexHead(value: unknown, key: string): StoredIndexHead | undefined {
   if (value === undefined || value === null) return undefined
   const parsed = headSchema.safeParse(value)
   if (!parsed.success || parsed.data.key !== key || !parsed.data.active && !parsed.data.pending) throw corrupt()
@@ -201,29 +203,4 @@ function hashIndexData(chunkIds: readonly string[], vectors: Record<string, { sh
   failure: unknown, warnings: readonly string[]): string {
   return digest(JSON.stringify([chunkIds, Object.entries(vectors).sort(([left], [right]) => left.localeCompare(right))
     .map(([id, vector]) => [id, vector.sha256]), failure ?? null, warnings]))
-}
-
-/** Standalone callers may supply an ephemeral store. Host always supplies the
- * filesystem store; this fallback has a hard storage bound and never evicts a
- * successful checkpoint behind the service's back. */
-export function createVolatileIndexStore(maxBytes: number): RetrievalCache {
-  const records = new Map<string, { value: unknown; bytes: number }>()
-  let bytes = 0
-  const put = (key: string, value: unknown) => {
-    const size = Buffer.byteLength(JSON.stringify(value)), next = bytes - (records.get(key)?.bytes ?? 0) + size
-    if (next > maxBytes) throw Object.assign(new Error('Supply a persistent store for this PDF index.'),
-      { code: 'pdf/index-storage-limit', budget: { kind: 'record', limit: maxBytes, used: bytes, requested: size } })
-    records.set(key, { value: structuredClone(value), bytes: size }); bytes = next
-  }
-  return {
-    async get(key) { return structuredClone(records.get(key)?.value) },
-    async set(key, value) { put(key, value) },
-    async compareAndSet(key, expected, value) {
-      if (JSON.stringify(records.get(key)?.value) !== JSON.stringify(expected)) return false
-      put(key, value)
-      return true
-    },
-    async clear() { records.clear(); bytes = 0 },
-    async delete(key) { bytes -= records.get(key)?.bytes ?? 0; records.delete(key) },
-  }
 }

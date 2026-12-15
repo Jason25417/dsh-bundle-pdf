@@ -13,7 +13,7 @@ export interface ReaderNoteEditorProps {
   busy?: boolean
   value: string
   color: string
-  textarea: RefObject<HTMLTextAreaElement>
+  textarea: RefObject<HTMLTextAreaElement | null>
   onChange(value: string): void
   onColorChange(color: string): void
   onEdit(): void

@@ -28,7 +28,7 @@ test('page tracking follows the visible page but preserves a user-edited page nu
   const Harness = () => {
     const readerElement = useRef<HTMLDivElement>(null)
     tracked = useReaderPageTracking({ snapshot, readerElement,
-      scrollportRef: (node: HTMLDivElement | null) => attached.push(node) })
+      scrollportRef: (node: HTMLDivElement | null) => { attached.push(node) } })
     return React.createElement('div', { ref: readerElement },
       React.createElement('input', { className: 'dsh-pdf-page-input' }),
       React.createElement('div', { ref: tracked.scrollRef }))
@@ -159,11 +159,10 @@ test('a clamped explicit jump survives queued scroll events while real movement 
   }
 })
 
-test('scroll preview needs sustained fast motion and gives way to reading, zoom and navigation', async () => {
+test('scroll preview needs sustained fast motion and gives way to reading, zoom and navigation', async t => {
   let now = 0
-  const { dom, restore } = createDom('<div id="root"></div><div id="scroller"></div>', {
-    values: { performance: { now: () => now } },
-  })
+  t.mock.method(performance, 'now', () => now)
+  const { dom, restore } = createDom('<div id="root"></div><div id="scroller"></div>')
   const root = createRoot(dom.document.getElementById('root')!)
   const scroll = dom.document.getElementById('scroller')!
   const navigation = { current: false }

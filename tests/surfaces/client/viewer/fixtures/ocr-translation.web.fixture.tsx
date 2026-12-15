@@ -72,7 +72,7 @@ function Fixture() {
   const [mode, setMode] = useState<'text' | 'region' | 'note'>('text')
   const [panel, setPanel] = useState<'ocr' | 'translation'>('ocr')
   const [language, setLanguage] = useState('zh'), [error, setError] = useState('')
-  const pointer = useRef<{ x: number; y: number }>()
+  const pointer = useRef<{ x: number; y: number } | undefined>(undefined)
   const screenshot = useReaderScreenshot({ pdf: pdf as NativeDocument, snapshot, tabSignal: tab.current.signal,
     displayOwnerToken: owner.current, ownerSequence: owner, regionPurpose, currentSnapshot: () => current.current,
     documentReady: () => true, setMode, setSelection, clearSelection: () => setSelection(null), clearAnnotation() {},

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { PdfDocumentIndexPolicy, PdfDocumentIndexSettings, PdfIndexingTask } from '../../../../contracts/indexing.js'
+import type { PdfDocumentIndexPolicy, PdfDocumentIndexSettings, PdfIndexInventory, PdfIndexingTask } from '../../../../contracts/indexing.js'
 import type { PdfIndexingApi, PdfIndexingClientSnapshot } from '../ports/indexing.js'
 import type { FloatingStatus } from '../components/FloatingStatusRail.js'
 
@@ -10,7 +10,16 @@ export interface ReaderIndexingControl {
   enabled: boolean
   label: string
   statusLabel: string
+  taskState?: PdfIndexingTask['state']
+  progress?: React.ReactNode
   onStart(): void
+  onCancel?(): void
+  cache?: {
+    identity: string
+    revision: string
+    inspect(signal: AbortSignal): Promise<PdfIndexInventory>
+    remove(indexId: string, signal: AbortSignal): Promise<PdfIndexInventory>
+  }
   /** Explicitly apply staged settings instead of resuming the accepted task plan. */
   onUpdate?(): void
   /** Explicit updates and rebuilds use desired settings, independently of continuation. */
@@ -39,22 +48,27 @@ function indexingLabel(task: PdfIndexingTask, t: ReaderIndexingOptions['t']): st
   return t(`reader.indexing.${task.progress.phase === 'ready' ? 'finalizing' : task.progress.phase}`)
 }
 
+function IndexTaskProgress({ task, progress, t }: { task: PdfIndexingTask; progress: NonNullable<PdfIndexingTask['progress']>
+  t(key: string): string }) {
+  return <>
+    <span className="dsh-pdf-indexing-progress-label">{t('reader.indexing.pages')} <span>{progress.indexedPages}/{progress.totalPages}</span></span>
+    <progress aria-label={`${t('reader.indexing.pages')}: ${task.title}`} max={progress.totalPages} value={progress.indexedPages} />
+    {progress.failedPages !== undefined && <span className="dsh-pdf-indexing-progress-label">
+      {t('reader.indexing.failedPages')} <span>{progress.failedPages}</span>
+    </span>}
+    <span className="dsh-pdf-indexing-progress-label">{t('reader.indexing.chunks')} <span>{progress.embeddedChunks}/{progress.totalChunks}</span></span>
+    <progress aria-label={`${t('reader.indexing.chunks')}: ${task.title}`} max={Math.max(1, progress.totalChunks)}
+      value={task.state !== 'running' || progress.indexedPages === progress.totalPages ? progress.embeddedChunks : undefined} />
+  </>
+}
+
 function IndexTaskContent({ task, connected, t }: { task: PdfIndexingTask; connected: boolean; t(key: string): string }) {
   const progress = task.progress
   return <span className="dsh-pdf-indexing-task">
     <strong className="dsh-pdf-indexing-task-title">{task.title}</strong>
     <span className="dsh-pdf-indexing-phase">{connected ? indexingLabel(task, t) : t('reader.indexing.unavailable')}</span>
     {task.failureCode && <span className="dsh-pdf-indexing-phase">{task.failureCode}</span>}
-    {connected && progress && task.state !== 'ready' && <>
-      <span className="dsh-pdf-indexing-progress-label">{t('reader.indexing.pages')} <span>{progress.indexedPages}/{progress.totalPages}</span></span>
-      <progress aria-label={`${t('reader.indexing.pages')}: ${task.title}`} max={progress.totalPages} value={progress.indexedPages} />
-      {progress.failedPages !== undefined && <span className="dsh-pdf-indexing-progress-label">
-        {t('reader.indexing.failedPages')} <span>{progress.failedPages}</span>
-      </span>}
-      <span className="dsh-pdf-indexing-progress-label">{t('reader.indexing.chunks')} <span>{progress.embeddedChunks}/{progress.totalChunks}</span></span>
-      <progress aria-label={`${t('reader.indexing.chunks')}: ${task.title}`} max={Math.max(1, progress.totalChunks)}
-        value={task.state !== 'running' || progress.indexedPages === progress.totalPages ? progress.embeddedChunks : undefined} />
-    </>}
+    {connected && progress && task.state !== 'ready' && <IndexTaskProgress task={task} progress={progress} t={t} />}
     {connected && progress?.reusedChunks !== undefined && progress.computedChunks !== undefined && <span className="dsh-pdf-indexing-phase">
       {t('reader.indexing.reused')}: {progress.reusedChunks} · {t('reader.indexing.computed')}: {progress.computedChunks}
     </span>}
@@ -82,6 +96,10 @@ export function useReaderIndexing({ api, sessionId, documentId, signal, t, onErr
   }, [api, sessionId, documentId, signal])
 
   const connected = snapshot.status === 'ready'
+  const inspect = useCallback((request: AbortSignal) =>
+    api!.inspect(sessionId, documentId!, AbortSignal.any([signal, request])), [api, sessionId, documentId, signal])
+  const remove = useCallback((id: string, request: AbortSignal) =>
+    api!.deleteIndex(sessionId, documentId!, id, AbortSignal.any([signal, request])), [api, sessionId, documentId, signal])
   async function diagnostics(task: PdfIndexingTask, action: 'report' | 'open'): Promise<void> {
     const key = `diagnostics:${task.documentId}:${task.occurrence}`
     if (!api?.diagnostics || !connected || signal.aborted || requests.current.has(key)) return
@@ -172,10 +190,6 @@ export function useReaderIndexing({ api, sessionId, documentId, signal, t, onErr
     || snapshot.dismissed?.[task.documentId] !== task.occurrence).map(task => {
     const active = task.state === 'queued' || task.state === 'running'
     const completed = task.state === 'ready'
-    const settings = snapshot.documents?.find(value => value.documentId === task.documentId)
-    const enabled = active || (settings?.enabled ?? snapshot.enabled)
-    const action = active ? 'cancel' : 'resume'
-    const actionLabel = t(active ? 'reader.cancel' : task.state === 'cancelled' ? 'reader.indexing.resume' : 'reader.indexing.retry')
     const diagnosticKey = `diagnostics:${task.documentId}:${task.occurrence}`
     return { id: `indexing:${task.documentId}`, occurrence: task.occurrence,
       className: 'dsh-pdf-indexing-status', kind: task.state === 'failed' ? 'error' : 'indexing',
@@ -188,10 +202,10 @@ export function useReaderIndexing({ api, sessionId, documentId, signal, t, onErr
       ...(completed ? { dismiss: { label: t('reader.activityDismiss'),
         ariaLabel: `${t('reader.activityDismiss')}: ${task.title}`, disabled: !connected,
         onClick: () => api.dismiss(sessionId, task.documentId, task.occurrence) } }
-        : { actions: [{ label: actionLabel,
-          ariaLabel: `${active ? t('reader.indexing.cancel') : actionLabel}: ${task.title}`,
-          disabled: !connected || !enabled || pending.has(task.documentId),
-          onClick: () => { void command(action, task.documentId) } }] }),
+        : active ? { actions: [{ label: t('reader.cancel'),
+          ariaLabel: `${t('reader.indexing.cancel')}: ${task.title}`,
+          disabled: !connected || pending.has(task.documentId),
+          onClick: () => { void command('cancel', task.documentId) } }] } : {}),
       ...(api.diagnostics ? { menuActions: [{ label: t(copied.get(task.documentId) === task.occurrence ? 'reader.indexing.copied' : 'reader.indexing.copyDiagnostics'),
           ariaLabel: `${t('reader.indexing.copyDiagnostics')}: ${task.title}`,
           disabled: !connected || signal.aborted || pending.has(diagnosticKey),
@@ -205,22 +219,30 @@ export function useReaderIndexing({ api, sessionId, documentId, signal, t, onErr
     activity: 'dot', content: t('reader.indexing.unavailable') })
   const current = snapshot.tasks.find(task => task.documentId === documentId)
   const settings = snapshot.documents?.find(value => value.documentId === documentId)
+  const active = current?.state === 'queued' || current?.state === 'running'
   const resumable = current?.state === 'failed' || current?.state === 'cancelled'
   const desiredEnabled = settings ? settings.enabled : snapshot.enabled
   const enabled = settings?.enabled ?? snapshot.enabled
   const workDisabled = !documentId || !connected || signal.aborted || pending.has(documentId)
-    || pending.has(`configuration:${documentId}`) || current?.state === 'queued' || current?.state === 'running'
+    || pending.has(`configuration:${documentId}`) || active
   const statusLabel = t(!connected ? snapshot.status === 'loading' ? 'reader.indexing.checking' : 'reader.indexing.unavailable'
     : !enabled ? 'reader.indexing.disabled' : current?.state === 'ready' ? 'reader.indexing.ready'
       : current?.state === 'queued' || current?.state === 'running' ? 'reader.indexing.running' : 'reader.indexing.start')
   const control: ReaderIndexingControl | undefined = api ? {
-    enabled,
+    enabled, taskState: current?.state,
+    progress: connected && active && current.progress ? <IndexTaskProgress task={current} progress={current.progress} t={t} /> : undefined,
     label: t(current?.state === 'cancelled' ? 'reader.indexing.resume' : current?.state === 'failed' ? 'reader.indexing.retry'
       : current?.state === 'ready' ? 'reader.indexing.update' : 'reader.indexing.start'),
     statusLabel: connected && enabled && current ? indexingLabel(current, t) : statusLabel,
     disabled: workDisabled || !enabled,
     updateDisabled: workDisabled || !desiredEnabled,
     onStart: () => { if (documentId) void command(resumable ? 'resume' : 'start', documentId) },
+    ...(documentId && active && connected && !pending.has(documentId) && !signal.aborted
+      ? { onCancel: () => { void command('cancel', documentId) } } : {}),
+    ...(documentId && connected ? { cache: { inspect, remove,
+      identity: JSON.stringify([sessionId, documentId]),
+      revision: JSON.stringify([settings?.revision, settings?.cacheRevision, enabled, current?.occurrence, active ? 'active' : current?.state]),
+    } } : {}),
     ...(desiredEnabled ? { onRebuild: () => { if (documentId) void command('rebuild', documentId) } } : {}),
     ...(settings ? { configuration: {
       identity: JSON.stringify([sessionId, documentId]), value: settings,

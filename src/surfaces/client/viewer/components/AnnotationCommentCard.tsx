@@ -63,8 +63,8 @@ export function AnnotationCommentCard({ viewport, getAnchor, getPosition, label,
   positionRef.current = getPosition
   const onVisibleRef = useRef(onVisible)
   onVisibleRef.current = onVisible
-  const preview = useRef<CardMove>()
-  const pending = useRef<PendingCardMove>()
+  const preview = useRef<CardMove | undefined>(undefined)
+  const pending = useRef<PendingCardMove | undefined>(undefined)
   const placementKey = placement?.join(',')
   const presented = useRef(placementKey)
   const markerId = `dsh-pdf-comment-arrow-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`

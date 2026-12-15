@@ -50,6 +50,7 @@ async function withIndexing(run: (f: {
   const other = idle(), listeners = new Set<() => void>(), failures: unknown[] = []
   const calls: Call[] = []
   const api: PdfIndexingApi = {
+    async inspect() { return { indexes: [] } }, async deleteIndex() { return { indexes: [] } },
     getSnapshot: session => session === 'session-a' ? current : other,
     subscribe(_session, listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
     async start(sessionId, id, signal) { calls.push({ action: 'start', sessionId, id, signal }) },
@@ -107,12 +108,13 @@ test('each PDF uses the existing task entry with accessible page and passage pro
     assert.deepEqual(f.calls.map(({ action, sessionId, id }) => ({ action, sessionId, id })), [{ action: 'cancel', sessionId: 'session-a', id: 'a' }])
     assert.equal(f.state().statuses.find(status => status.id === 'indexing:a')?.activity, 'progress', 'an accepted command does not fabricate Host completion')
     await f.publish({ ...running(), tasks: [{ ...running().tasks[0]!, state: 'cancelled' }] })
-    await act(async () => { popover.querySelector<HTMLButtonElement>('[aria-label="Resume indexing: alpha.pdf"]')!.click() })
+    assert.equal(popover.querySelector('[aria-label="Resume indexing: alpha.pdf"]'), null)
+    await act(async () => { f.state().control!.onStart() })
     assert.equal(f.calls.at(-1)?.action, 'resume')
   })
 })
 
-test('the search control starts the current PDF once, respects unavailable connections and aborts old session commands', async () => {
+test('the Index control starts the current PDF once, respects unavailable connections and aborts old session commands', async () => {
   await withIndexing(async f => {
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
@@ -189,13 +191,13 @@ test('closing a notification dismisses completion without changing the search re
   })
 })
 
-test('failed tasks resume their checkpoints from the task panel and search while disabled engines stay unavailable', async () => {
+test('failed tasks resume their checkpoints from Index while disabled engines stay unavailable', async () => {
   await withIndexing(async f => {
     await f.publish({ ...running(), revision: 'failed', tasks: [{ ...running().tasks[0]!, state: 'failed' }] })
     assert.equal(f.state().control!.label, 'Retry indexing')
     assert.equal(f.state().control!.statusLabel, 'Indexing failed')
-    const button = f.container.querySelector<HTMLButtonElement>('[aria-label="Retry indexing: alpha.pdf"]')!
-    await act(async () => { button.click() })
+    assert.equal(f.container.querySelector('[aria-label="Retry indexing: alpha.pdf"]'), null)
+    await act(async () => { f.state().control!.onStart() })
     assert.deepEqual(f.calls.map(({ action, sessionId, id }) => ({ action, sessionId, id })),
       [{ action: 'resume', sessionId: 'session-a', id: 'a' }])
     await act(async () => { f.state().control!.onRebuild!() })
@@ -415,8 +417,7 @@ test('task cards expose one contextual action while diagnostics stay in the more
         assert.equal(status.dismiss?.ariaLabel, 'Close notification: alpha.pdf')
       } else {
         assert.equal(status.dismiss, undefined)
-        assert.equal(status.actions?.length, 1)
-        assert.equal(status.actions![0]!.label, state === 'running' ? 'Cancel' : state === 'failed' ? 'Retry indexing' : 'Resume indexing')
+        assert.deepEqual(status.actions?.map(action => action.label) ?? [], state === 'running' ? ['Cancel'] : [])
       }
     }
     assert.deepEqual(f.calls, [], 'presenting actions does not start, stop or clear the Host index')

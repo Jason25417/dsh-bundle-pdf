@@ -64,7 +64,7 @@
 .dsh-pdf-reader .dsh-pdf-sidebar-tab.is-active {
   background: var(--pdf-sidebar-selected-bg);
 }
-.dsh-pdf-sidebar :is(.dsh-pdf-search-panel, .dsh-pdf-translation-panel, .dsh-pdf-ocr-scroll) > .dsh-pdf-panel-scroll {
+.dsh-pdf-sidebar :is(.dsh-pdf-search-panel, .dsh-pdf-index-panel, .dsh-pdf-translation-panel, .dsh-pdf-ocr-scroll) > .dsh-pdf-panel-scroll {
   padding-top: var(--pdf-sidebar-inset); padding-bottom: var(--pdf-sidebar-inset);
 }
 .dsh-pdf-reader .dsh-pdf-sidebar-panels :is(button, input, select, textarea) { border-radius: var(--pdf-sidebar-control-radius); }

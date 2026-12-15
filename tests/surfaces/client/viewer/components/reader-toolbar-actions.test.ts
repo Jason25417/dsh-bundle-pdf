@@ -14,7 +14,7 @@ const readyState: ReaderToolbarState = {
 }
 
 async function withToolbar(run: (f: {
-  container: HTMLElement; calls: string[]; menu: React.RefObject<HTMLDetailsElement>
+  container: HTMLElement; calls: string[]; menu: React.RefObject<HTMLDetailsElement | null>
   render(state?: Partial<ReaderToolbarState>, explanation?: ExplanationToolsProps): Promise<void>
   openMenu(): Promise<void>
 }) => Promise<void>) {
@@ -106,7 +106,7 @@ test('both command surfaces preserve clean, staged, conflicting and write-locked
   })
 })
 
-test('document controls leave indexing actions to search while retaining the shared task entry', async () => {
+test('document controls leave indexing actions to the Index sidebar while retaining the shared task entry', async () => {
   await withToolbar(async f => {
     await f.openMenu()
     assert.equal(f.container.querySelector('[data-document-command="index"]'), null)

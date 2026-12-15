@@ -64,8 +64,8 @@ export function PageThumbnailPanel({ pdf, active, fileVisible = true, viewState,
   const visible = active && fileVisible
   const { root, start, end, scrollToRow, totalHeight } = useVirtualRows(rowCount, rowHeight, visible, 1)
   const measuredColumns = useRef(columns)
-  const previous = useRef<{ pdf: ReaderDocument; view?: PageThumbnailViewState; columns: number }>()
-  const resume = useRef<{ initialPage: number; readingPage: number }>()
+  const previous = useRef<{ pdf: ReaderDocument; view?: PageThumbnailViewState; columns: number } | undefined>(undefined)
+  const resume = useRef<{ initialPage: number; readingPage: number } | undefined>(undefined)
 
   useLayoutEffect(() => {
     const element = root.current

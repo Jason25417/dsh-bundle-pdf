@@ -154,9 +154,9 @@ export function TranslationPanel({ selection, engineName, translate, rememberTar
   const alive = useRef(false)
   const closeRequested = useRef(false)
   const generation = useRef(0)
-  const active = useRef<AbortController>()
+  const active = useRef<AbortController | undefined>(undefined)
   const preferenceGeneration = useRef(0)
-  const latestResult = useRef<PanelResult>()
+  const latestResult = useRef<PanelResult | undefined>(undefined)
   const titleId = useId()
   const [state, setState] = useState<TranslationPanelState>(() =>
     selection.panel?.saved ?? { targetLanguage: selection.targetLanguage, status: 'loading' })

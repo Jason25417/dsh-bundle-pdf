@@ -5,12 +5,10 @@ import type { NativeDocument } from '../rendering/document.js'
 import type { useReaderOcr } from '../controllers/use-reader-ocr.js'
 import type { useReaderSearch } from '../controllers/use-reader-search.js'
 import type { useReaderTranslation } from '../controllers/use-reader-translation.js'
-import type { ReaderIndexingControl } from '../controllers/use-reader-indexing.js'
 import { AnnotationList, type AnnotationListViewState } from './AnnotationList.js'
 import { OcrTranscriptPanel } from './OcrTranscriptPanel.js'
 import { ScrollablePanel, type PanelScrollPositions } from './ScrollablePanel.js'
 import { TranslationPanel } from './TranslationPanel.js'
-import { DocumentIndexSettings } from './DocumentIndexSettings.js'
 import { readingSidebarSections, type ReadingSidebarSection } from './ReadingSidebar.js'
 
 type OcrTranscript = ReturnType<typeof useReaderOcr>['ocrTranscript']
@@ -37,7 +35,7 @@ export interface ReaderSidebarPanelsOptions {
   jump(page: number, point?: { x?: number; y?: number }): void
   ocrTranscript: OcrTranscript
   search: Search
-  indexing?: ReaderIndexingControl
+  indexPanel?: React.ReactNode
   translation: Translation
   rememberTargetLanguage?: (language: string) => Promise<boolean>
   translationEngine: string
@@ -49,7 +47,7 @@ export interface ReaderSidebarPanelsOptions {
 /** Four independent feature panels sharing the same Reader sidebar chrome. */
 export function readerSidebarPanels(options: ReaderSidebarPanelsOptions) {
   const { snapshot, pdf, annotations, selectedAnnotation, clearAnnotation, selectAnnotation,
-    jump, ocrTranscript, search, indexing, translation, rememberTargetLanguage, translationEngine,
+    jump, ocrTranscript, search, translation, rememberTargetLanguage, translationEngine,
     translationRegistry, t } = options
   const activeTranscript = snapshot && ocrTranscript
     && ocrTranscript.result.documentId === snapshot.id
@@ -79,8 +77,6 @@ export function readerSidebarPanels(options: ReaderSidebarPanelsOptions) {
           {search.searching ? t('reader.searching') : t('reader.search')}</button>
       </form>
       <p className="dsh-pdf-muted">{t('reader.searchCoverage')}</p>
-      {indexing && <DocumentIndexSettings key={indexing.configuration?.identity ?? snapshot?.id}
-        control={indexing} t={t} />}
       {search.searched && <p>{search.hits.length ? `${search.hits.length}${search.hits.length >= 500 ? '+' : ''} ${t('reader.results')}` : t('reader.noResults')}</p>}
       {search.hits.map((hit, index) => <button className="dsh-pdf-search-hit" key={index}
         onClick={() => jump(hit.page, hit.x === undefined || hit.y === undefined ? {} : { x: hit.x, y: hit.y })}>
@@ -88,6 +84,11 @@ export function readerSidebarPanels(options: ReaderSidebarPanelsOptions) {
           ? t(hit.x === undefined ? 'reader.ocrPageMatch' : 'reader.ocrText') : t('reader.nativeText')}</strong>
         <span>{hit.text}</span>
       </button>)}
+    </ScrollablePanel>,
+    index: <ScrollablePanel className="dsh-pdf-index-panel" title={t('reader.sidebar.index')}
+      verticalLabel={t('reader.verticalScroll')} horizontalLabel={t('reader.horizontalScroll')}
+      scrollPositions={active('index') ? options.scrollPositions : undefined} scrollContent={pdf ?? undefined}>
+      {options.indexPanel ?? <p role="status">{t('reader.indexing.unavailable')}</p>}
     </ScrollablePanel>,
     translation: translation.selection ? <TranslationPanel selection={translation.selection} translate={translation.translate}
       scrollPositions={active('translation') ? options.scrollPositions : undefined}

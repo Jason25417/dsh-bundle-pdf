@@ -67,7 +67,7 @@ const startRelatedArgs = z.object({ documentId, query: z.string().min(4).max(512
   topK: z.number().int().min(1).max(20).optional(),
   fromPage: page.optional(), maxPages: z.number().int().min(1).max(100000).optional() }).strict()
 const relatedArgs = z.union([continueSearchArgs, startRelatedArgs])
-const statusArgs = z.object({ documentId }).strict()
+const statusArgs = startRelatedArgs.pick({ documentId: true, fromPage: true, maxPages: true })
 const navigateArgs = z.union([
   z.object({ documentId, page, contentVersion: z.string().min(1).max(512),
     tabId: z.string().min(1).max(512).optional() }).strict(),
@@ -325,11 +325,14 @@ export function registerPdfAgentTools(ctx: Pick<Context, 'tools' | 'get'> & { on
 
   toolContext.tools.register(defineTool({
     name: 'pdf_status',
-    description: 'Inspect an explicitly opened PDF working copy in this agent session: page count, versions, revision, dirty/conflict state, visibility and document/backend capabilities. Call this before starting pdf_semantic_search; capabilities.semanticSearch must be true. If false, read capabilityDetails.semanticSearch.reason and use pdf_keyword_search plus pdf_page_read without calling the result semantic search or changing the user’s engine settings. Capability booleans mean currently available; capabilityDetails distinguishes supported, available and reasons (including read-only PDFs and selected OCR/image backends). This is an observed snapshot, not a reservation or fresh check for external file edits. Does not open the reader UI or read page contents.',
-    parameters: { documentId: DOCUMENT_INPUT }, output,
+    description: 'Inspect an explicitly opened PDF working copy in this agent session: page count, versions, revision, dirty/conflict state, visibility and document/backend capabilities. Call this before starting pdf_semantic_search; capabilities.semanticSearch must be true. If false, read capabilityDetails.semanticSearch.reason and use pdf_keyword_search plus pdf_page_read without calling the result semantic search or changing the user’s engine settings. Capability booleans mean currently available; capabilityDetails distinguishes supported, available and reasons (including read-only PDFs and selected OCR/image backends). For a page-limited semantic search, pass the same fromPage and maxPages to check index coverage. The check validates stored index data without opening a Reader tab.',
+    parameters: { documentId: DOCUMENT_INPUT,
+      fromPage: { type: 'integer', description: 'First physical page for the semantic index check. Defaults to page 1.' },
+      maxPages: { type: 'integer', description: 'Number of pages for the semantic index check, 1-100000. Defaults to the remaining pages.' },
+    }, output,
     isConcurrencySafe: () => true,
     async execute(raw, exec) {
-      const { documentId } = statusArgs.parse(raw)
+      const { documentId, ...scope } = statusArgs.parse(raw)
       const sessionId = requireSession(exec)
       const result = observePdfStatus(workspaces, sessionId, documentId)
       background.touch(sessionId, documentId)
@@ -339,7 +342,7 @@ export function registerPdfAgentTools(ctx: Pick<Context, 'tools' | 'get'> & { on
       const selectedBindings = JSON.stringify(routing.bindings())
       const capabilities = await documentCapabilities(observed, sessionId, {
         ocr: routing.ocr(), image: routing.image(),
-        retrieval: { availability: (owner, signal) => retrieval.availability(owner, signal, documentId) },
+        retrieval: { availability: (owner, signal) => retrieval.availability(owner, signal, documentId, scope) },
         navigation: agentNavigation !== undefined, visible: visibleInReader,
       }, exec.signal)
       const latest = workspaces.readSnapshot(sessionId, documentId)
@@ -370,7 +373,7 @@ export function registerPdfAgentTools(ctx: Pick<Context, 'tools' | 'get'> & { on
 
   toolContext.tools.register(defineTool({
     name: 'pdf_semantic_search',
-    description: 'Find evidence for a concept or question in an opened PDF, including unread pages. First check pdf_status: capabilities.semanticSearch must be true; otherwise read the reason and use keyword search plus reading, without changing engine settings or claiming semantic retrieval. Start with documentId/query and optional scope. Continue hasMore=true with ONLY {searchId} on this tool; unknown/expired IDs require a new search. building has no globally ranked candidates; incomplete ranks available content and reports failedPages; only complete covers the full requested scope. Failed enrichment needs an explicit index retry, not an invented continuation. Coverage summarizes OCR/empty/description page sets and quality issues; omitted pages are not known-clean pages. Results are leads, not answers or proof of absence. Each quote is the entire range of evidence.refId. Read necessary context and narrow with pdf_evidence_read when only a subpassage should be annotated; an already exact target needs no redundant derivation. evidence.capabilities distinguishes native text, derived OCR and generated visual descriptions; only native text is eligible for geometry-validated markup. OCR/description references navigate at verified source-page precision. Missing characters and complex layouts may require page reading or visual inspection. No navigation or editing occurs.',
+    description: 'Find evidence for a concept or question in an opened PDF, including unread pages. First check pdf_status: capabilities.semanticSearch must be true; otherwise read the reason and use keyword search plus reading, without changing engine settings or claiming semantic retrieval. Check the same page scope in pdf_status. Start with documentId/query and optional scope. Continue hasMore=true with ONLY {searchId} on this tool; unknown/expired IDs require a new search. Semantic search reads a complete, compatible index for the requested pages. If none is ready, ask the user to build or resume it in the reader’s Index tab. Coverage summarizes OCR/empty/description page sets and quality issues; omitted pages are not known-clean pages. Results are leads, not answers or proof of absence. Each quote is the entire range of evidence.refId. Read necessary context and narrow with pdf_evidence_read when only a subpassage should be annotated; an already exact target needs no redundant derivation. evidence.capabilities distinguishes native text, derived OCR and generated visual descriptions; only native text is eligible for geometry-validated markup. OCR/description references navigate at verified source-page precision. Missing characters and complex layouts may require page reading or visual inspection. No navigation or editing occurs.',
     parameters: { documentId: { type: 'string', description: 'Required to start a search. Omit when continuing with searchId.' },
       query: { type: 'string', description: 'Required to start: the user question or concept, 4-512 characters. Omit with searchId.' },
       topK: { type: 'integer', description: 'Ranked candidates, 1-20; default 6.' },
@@ -384,10 +387,15 @@ export function registerPdfAgentTools(ctx: Pick<Context, 'tools' | 'get'> & { on
       const sessionId = requireSession(exec)
       return relatedSearches.run(sessionId, args, exec.signal, async (input, cursor) => {
         background.touch(sessionId, input.documentId)
-        const available = await retrieval.availability(sessionId, exec.signal, input.documentId)
-        if (available.status !== 'available') throw Object.assign(new Error(available.reason), { code: 'pdf/semantic-unavailable' })
-        const { nextCursor, ...value } = await retrieval.search(sessionId, { ...input, mode: 'semantic', cursor }, exec.signal)
-        return { value, nextCursor }
+        try {
+          const { nextCursor, ...value } = await retrieval.search(sessionId, { ...input, mode: 'semantic', cursor }, exec.signal)
+          return { value, nextCursor }
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'pdf/retrieval-engine-unavailable') {
+            throw Object.assign(new Error(error.message, { cause: error }), { code: 'pdf/semantic-unavailable' })
+          }
+          throw error
+        }
       })
     },
   }))

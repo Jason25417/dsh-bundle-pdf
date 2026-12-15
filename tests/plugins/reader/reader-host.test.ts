@@ -260,7 +260,7 @@ function indexingEngine(embed: EmbeddingEngine['embed']): EmbeddingEngine {
       fingerprint: 'fixture-index', encoding: 'fixture', dimensions: 2, maxBatchSize: 8, maxInputCharacters: 16000 }), embed }
 }
 
-test('opening a PDF starts shared background indexing without a synthetic query or delaying open', { skip: !existsSync(indexingWorker) }, async t => {
+test('opening, inspecting and searching leave a missing index idle until the user starts it', { skip: !existsSync(indexingWorker) }, async t => {
   const assets = await assetFixture(t), sessionId = 'preindex-owner', runtime = host({ agentSessionId: sessionId })
   runtime.ctx.pdfNative.executable = indexingWorker
   const config = (Config as unknown as (input: Record<string, unknown>) => HostConfig)({ embeddingEngine: 'fixture' })
@@ -275,18 +275,40 @@ test('opening a PDF starts shared background indexing without a synthetic query 
   }))
   try {
     const opened = await openSyntheticDocument(runtime, assets, sessionId, 'An atomic transaction rolls back changes.')
-    await waitForIndexing(() => purposes.length > 0)
-    assert.deepEqual(purposes, ['document'], 'opening completes while document vectors are still pending')
     const execution = { agent: { session: { id: sessionId, header: {} } }, signal: new AbortController().signal }
+    const control = async (action: string, indexId?: string) => {
+      const response = await runtime.routes.get('/api/pdf.indexing')!.fetch(infoRequest({
+        type: 'client-request', method: 'pdf.indexing', rpcId: 'manual-index',
+        payload: { action, sessionId, ...(action !== 'status' && { documentId: opened.documentId }), ...(indexId && { indexId }) },
+      }))
+      const body = await response.json() as { result: { ok: boolean; value: {
+        inventory?: { indexes: { id: string; state: string }[] }; tasks: { state: string }[] } } }
+      assert.equal(body.result.ok, true, JSON.stringify(body.result))
+      return body.result.value
+    }
+    assert.deepEqual((await control('inspect')).inventory?.indexes, [])
+    const query = { documentId: opened.documentId, query: 'rollback' }
+    await assert.rejects(runtime.registeredTools.get('pdf_semantic_search')!.execute(query, execution))
+    assert.deepEqual(purposes, [])
+    await control('start')
+    await waitForIndexing(() => purposes.length > 0)
+    assert.deepEqual(purposes, ['document'])
     const service = runtime.services.get('pdf') as { dispatch(session: string, input: unknown, agent: unknown, signal: AbortSignal): Promise<{ id: string }> }
     const ui = await service.dispatch(sessionId, { action: 'open', sessionId, owner: 'ui', referenceId: 'reader-view',
       address: `dsh-resource://file/session/${sessionId}/${opened.path}` }, execution.agent, execution.signal)
     assert.equal(ui.id, opened.documentId, 'UI takes over the same working copy')
     finish()
+    await waitForIndexing(async () => (await control('status')).tasks[0]?.state === 'ready')
     const search = await runtime.registeredTools.get('pdf_semantic_search')!.execute({ documentId: opened.documentId, query: 'rollback' }, execution) as { status: string }
     assert.equal(search.status, 'complete')
     assert.equal(purposes.filter(purpose => purpose === 'document').length, 1)
     assert.equal(purposes.filter(purpose => purpose === 'query').length, 1)
+    const indexes = (await control('inspect')).inventory!.indexes
+    assert.equal(indexes.length, 1)
+    assert.equal(indexes[0]!.state, 'reusable')
+    assert.deepEqual((await control('delete', indexes[0]!.id)).inventory!.indexes, [])
+    await assert.rejects(runtime.registeredTools.get('pdf_semantic_search')!.execute(query, execution))
+    assert.deepEqual(purposes, ['document', 'query'])
   } finally { finish(); await runtime.disposeEffects() }
   assert.equal(runtime.configListeners.size, 0)
 })
@@ -296,8 +318,10 @@ test('Host indexing diagnostics preserve the failed run on disk and across a suc
   runtime.ctx.pdfNative.executable = indexingWorker
   const config = (Config as unknown as (input: Record<string, unknown>) => HostConfig)({ embeddingEngine: 'fixture' })
   const nativeOpens: string[] = []
-  runtime.ctx.sessionController.canOpenWorkspacePath = () => true
-  runtime.ctx.sessionController.openWorkspacePath = async ({ path }) => { nativeOpens.push(path) }
+  runtime.services.set('desktopFiles', {
+    canOpen: () => true,
+    open: async ({ path }: { path: string }) => { nativeOpens.push(path) },
+  })
   await apply(runtime.ctx, config, assets)
   let fail = true
   ;(runtime.services.get('pdfEmbedding') as EmbeddingRegistry).register(indexingEngine(async request => {
@@ -315,6 +339,7 @@ test('Host indexing diagnostics preserve the failed run on disk and across a suc
   type Status = { tasks: Array<{ occurrence: number; state: string }> }
   try {
     const opened = await openSyntheticDocument(runtime, assets, sessionId, 'Private sample paragraph for synthetic indexing.')
+    await call('pdf.indexing', { action: 'start', sessionId, documentId: opened.documentId })
     let failed!: Status
     await waitForIndexing(async () => {
       failed = await call('pdf.indexing', { action: 'status', sessionId }) as Status
@@ -427,6 +452,9 @@ test('document content choices use current global engines and cancel work on glo
     }))
     const body = await reset.json() as { result: { ok: boolean } }
     assert.equal(body.result.ok, true)
+    assert.deepEqual((await control({ action: 'status', sessionId })).tasks, [])
+    assert.equal(calls.length, 2)
+    await control({ action: 'start', sessionId, documentId: opened.documentId })
     await waitForIndexing(() => calls.length === 3)
   } finally { finishSecond(); await runtime.disposeEffects() }
   assert.equal(runtime.configListeners.size, 0)
@@ -453,6 +481,7 @@ test('indexing controls use the resource Session and a long poll reauthorizes be
   }
   try {
     const opened = await openSyntheticDocument(runtime, assets, sessionId)
+    await call({ action: 'start', sessionId, documentId: opened.documentId })
     await waitForIndexing(() => signals.length === 1)
     const current = await call({ action: 'status', sessionId })
     assert.equal(current.value!.tasks[0]!.documentId, opened.documentId)
@@ -529,13 +558,15 @@ test('Host plugin installs its authenticated routes, tools, services and isolate
 test('settings model choices reuse the official catalog without an active PDF or conversation mutation', async t => {
   const runtime = host(), assets = await assetFixture(t)
   let reads = 0
-  Object.assign(runtime.ctx.sessionController, {
-    async modelCatalog() {
+  runtime.services.set('modelController', {
+    async catalog() {
       reads++
       return { groups: [{ id: 'provider', name: 'Provider', models: [
         { id: 'text', name: 'Text' }, { id: 'visual', name: 'Visual' },
       ] }], failures: [] }
     },
+  })
+  Object.assign(runtime.ctx.sessionController, {
     selectModel() { assert.fail('PDF model settings must not select a conversation model') },
   })
   runtime.services.set('llm', { async resolveModelInfo(_provider: string, model: string) {

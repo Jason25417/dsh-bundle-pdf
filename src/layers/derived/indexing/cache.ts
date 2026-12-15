@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { MAX_RETRIEVAL_PARAGRAPH_BREAKS, RETRIEVAL_TEXT_VERSION, validParagraphBreaks } from '../content/retrieval/text.js'
 import { compactRetrievalVector } from './vector.js'
-import type { RetrievalCache } from './types.js'
+import type { IndexWriteOwner, RetrievalCache } from './types.js'
 
 export const RETRIEVAL_EXTRACTION_VERSION = 'page-content-v3-representations'
 export const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
@@ -133,21 +133,21 @@ export function decodeCachedVector(value: unknown, dimensions: number): number[]
   return Math.abs(squaredNorm - 1) <= 1e-5 ? vector : undefined
 }
 
-async function readVectorCache(cache: RetrievalCache | undefined, key: string, dimensions: number): Promise<{
+async function readVectorCache(cache: RetrievalCache | undefined, key: string, dimensions: number, owner?: IndexWriteOwner): Promise<{
   record: CachedRetrievalVector; vector: number[]
 } | undefined> {
   try {
-    const value = await cache?.get(key)
+    const value = owner && cache?.getIndexVector ? await cache.getIndexVector(owner, key) : await cache?.get(key)
     const vector = decodeCachedVector(value, dimensions)
     return vector ? { record: { ...value as CachedRetrievalVector }, vector } : undefined
   } catch (error) { if (storageFailure(error)) throw error; return undefined }
 }
 
 /** Preserve the exact verified Float32 bytes when a checkpoint references this cache entry. */
-export async function readCachedVectorRecord(cache: RetrievalCache | undefined, key: string, dimensions: number): Promise<{
+export async function readCachedVectorRecord(cache: RetrievalCache | undefined, key: string, dimensions: number, owner?: IndexWriteOwner): Promise<{
   record: CachedRetrievalVector
 } | undefined> {
-  const loaded = await readVectorCache(cache, key, dimensions)
+  const loaded = await readVectorCache(cache, key, dimensions, owner)
   return loaded ? { record: loaded.record } : undefined
 }
 

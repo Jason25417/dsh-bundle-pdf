@@ -291,6 +291,7 @@ test('manual structural reindex reuses valid content while a changed source prod
   const f = fixture()
   try {
     const original = await f.retrieval.search('a', query('ocrkeyword'), signal)
+    await f.retrieval.prepare('a', { documentId: 'doc-a' }, signal)
     const semantic = await f.retrieval.search('a', { ...query('ocrkeyword'), mode: 'semantic' }, signal)
     const recognitions = f.state.recognitions, descriptions = f.state.descriptions
     const contentReads = new Map(f.state.contentReads)
@@ -370,24 +371,17 @@ test('an actual disk change after reference minting rejects delivery even when t
   } finally { await f.dispose() }
 })
 
-test('optional image interpretation failure returns the available native evidence with explicit incomplete coverage', async () => {
+test('optional image interpretation failure preserves native checkpoints; semantic search waits for an explicit retry', async () => {
   const f = fixture()
   f.state.imageFailure = true
   try {
     const input = { ...query('nativekeyword'), mode: 'semantic' as const, fromPage: 1, maxPages: 1 }
-    const result = await f.retrieval.search('a', input, signal)
-    assert.equal(result.status, 'incomplete')
-    assert.equal(result.candidates.length, 1)
-    assert.equal(result.candidates[0]!.source, 'native-text')
-    assert.equal(result.candidates[0]!.evidence.source, 'pdf-text')
-    assert.equal(result.coverage.failedPages.length, 1)
-    assert.equal(result.coverage.failedPages[0]!.page, 1)
-    assert.equal(result.nextCursor, undefined)
-    assert.equal(result.coverage.failedPages[0]!.code, 'pdf/image-failed')
+    await assert.rejects(f.retrieval.prepare('a', { documentId: 'doc-a', fromPage: 1, maxPages: 1 }, signal))
     await assertIncompleteNativeCheckpoint(f, 'pdf/image-failed')
-    const again = await f.retrieval.search('a', input, signal)
-    assert.equal(again.status, 'incomplete')
-    assert.equal(f.state.descriptions, 1, 'searching the partial checkpoint does not silently repeat optional model calls')
+    const attempts = f.state.descriptions
+    assert.ok(attempts > 0)
+    await assert.rejects(f.retrieval.search('a', input, signal), { code: 'pdf/index-not-ready' })
+    assert.equal(f.state.descriptions, attempts, 'searching the partial checkpoint does not silently repeat optional model calls')
 
     f.state.imageFailure = false
     const nativeReads = f.state.nativeReads.length
@@ -395,14 +389,13 @@ test('optional image interpretation failure returns the available native evidenc
     assert.equal(f.state.nativeReads.length, nativeReads, 'resume reuses the successful native layer while repairing its failed enrichment')
     const resumed = await f.retrieval.search('a', input, signal)
     assert.equal(resumed.status, 'complete')
-    assert.equal(resumed.indexGeneration, result.indexGeneration, 'resume repairs the existing pending generation')
     assert.deepEqual(resumed.coverage.failedPages, [])
     assert.deepEqual(resumed.coverage.imageDescriptionPages, [1])
     assert.ok(resumed.candidates.some(candidate => candidate.evidence.source === 'pdf-text'))
-    assert.equal(f.state.descriptions, 2)
+    assert.equal(f.state.descriptions, attempts + 1)
     f.state.denied = true
     await assert.rejects(f.retrieval.search('a', input, signal), { code: 'pdf/access-denied' })
-    assert.equal(f.state.descriptions, 2, 'a repaired cached index still cannot bypass current caller authorization')
+    assert.equal(f.state.descriptions, attempts + 1, 'a repaired cached index still cannot bypass current caller authorization')
     assert.equal(f.state.pins, 0)
   } finally { await f.dispose() }
 })

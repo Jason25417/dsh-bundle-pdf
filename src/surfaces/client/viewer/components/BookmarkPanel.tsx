@@ -65,8 +65,8 @@ export function BookmarkPanel({ pdf, active, fileVisible = true, viewState, curr
   }
   const [drag, setDrag] = useState<{ id: string; revision: number }>()
   const [dropTarget, setDropTarget] = useState<{ id: string; placement: OutlinePlacement }>()
-  const pendingReveal = useRef<string>()
-  const pendingRevision = useRef<number>()
+  const pendingReveal = useRef<string | undefined>(undefined)
+  const pendingRevision = useRef<number | undefined>(undefined)
   const focusAfterReveal = useRef(false)
   const addButton = useRef<HTMLButtonElement>(null)
   const editing = useOutlineEditing(outlineAccess, currentPage, t, fileVisible)

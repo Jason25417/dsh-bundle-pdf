@@ -12,7 +12,7 @@ Read PDFs alongside your [DeepSeek Harness](https://github.com/deepseek-ai/deeps
 - **Agent control**: read, search, annotate, edit bookmarks and fill existing AcroForm fields in the same draft as the user.
 - **Save and recover**: undo/redo, draft recovery, save/save as, and source-file conflict detection.
 - **Signed PDFs**: signed or possibly signed files remain editable, but saving rewrites the PDF and invalidates any existing signature. The plugin does not verify signature authenticity. Certification signatures that forbid changes require an additional confirmation; use Save as first if you need to preserve the verifiable original.
-- **OCR and retrieval**: region capture, text recognition and experimental semantic search with your own embedding service. Disk-backed indexes include scanned-page text and image descriptions, resume interrupted work, and survive restarts and annotation-only saves.
+- **OCR and retrieval**: region capture, text recognition and experimental semantic search with your own embedding service. Use the reader’s Index tab to build, check or delete each model’s index for the current PDF. Disk-backed indexes include scanned-page text and image descriptions, resume interrupted work, and survive restarts and annotation-only saves.
 - **Input shortcuts**: in explanation, comment and note editors, **Enter** saves, **Shift+Enter** inserts a newline, and **Esc** cancels.
 - **Low-zoom reading**: below **50%** zoom the reader is browse-only. Scrolling, search, links and annotations remain available, but text selection and copy are disabled until you zoom back to 50%.
 

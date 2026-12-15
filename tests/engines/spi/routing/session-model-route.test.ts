@@ -22,6 +22,20 @@ function context(options: {
   }
 }
 
+test('session model route prefers Agent.model.current() when available', async () => {
+  const active = { provider: 'agent', model: 'm-active', reasoningEffort: 'medium' }
+  const ctx = context({
+    pending: { provider: 'pending', model: 'm1' },
+    header: { config: { provider: 'header', model: 'm2' } },
+  })
+  ctx.sessionController.resolveAgent = async () => ({
+    agent: { session: {}, model: { current: () => active } },
+  })
+  const route = await resolveSessionModel(ctx, 'session-a', signal())
+  assert.deepEqual(route, active)
+  assert.notEqual(route, active)
+})
+
 test('session model route copies the pending selection ahead of request-header and default models', async () => {
   const pending = { provider: 'pending', model: 'm1', reasoningEffort: 'high' }
   const route = await resolveSessionModel(context({ pending,

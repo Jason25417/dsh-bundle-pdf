@@ -58,6 +58,13 @@ it.each(['retained', 'remounted'])('restores the reading sidebar across file swi
     await expect.poll(() => bookmarks.getAttribute('aria-expanded')).toBe('true')
     expect(await name.count()).toBe(0)
     expect(await reader.locator('.dsh-pdf-bookmark-row').count()).toBe(0)
+    const indexTab = reader.getByRole('tab', { name: 'Index', exact: true })
+    await indexTab.click()
+    await file('beta.pdf').click()
+    await expect.poll(() => searchTab.getAttribute('aria-selected')).toBe('true')
+    await file('alpha.pdf').click()
+    await expect.poll(() => indexTab.getAttribute('aria-selected')).toBe('true')
+    expect(await indexTab.getAttribute('aria-expanded')).toBe('true')
     expect(errors).toEqual([])
   } finally { await browser.close() }
 })

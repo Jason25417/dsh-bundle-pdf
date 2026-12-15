@@ -9,10 +9,12 @@ import { launchPdfBrowser as launchBrowser } from '../launch.ts'
 import { openSidebarSection } from '../support/toolbar.ts'
 import { indexingFixture, mountIndexingControls, openIndexingTaskActions, openIndexingTasks, saveIndexingControlsShot } from '../support/indexing.ts'
 
-it('shows per-PDF indexing progress and cancels and resumes through the shared task entry', async () => {
+it('builds a PDF index explicitly, resumes progress and manages each cached model independently', async () => {
   const scaffold = await launchWebScaffold({ profile: { packages: [{ dir: ROOT, enabled: true }] } })
   let browser: Browser | undefined
   let unregister: (() => void) | undefined
+  let unregisterSecond: (() => void) | undefined
+  let secondBatches = 0
   const pending: Array<{ signal: AbortSignal; texts: string[]; complete(): void }> = []
   try {
     const embeddings = scaffold.ctx.get('pdfEmbedding') as EmbeddingRegistry
@@ -29,6 +31,12 @@ it('shows per-PDF indexing progress and cancels and resumes through the shared t
           if (request.signal.aborted) abort()
         })
       },
+    })
+    unregisterSecond = embeddings.register({
+      descriptor: { id: 'fixture.second', name: 'Second fixture model', version: '1', execution: 'local' },
+      describe: () => ({ engineId: 'fixture.second', engineVersion: '1', model: 'second', modelRevision: '1',
+        dimensions: 2, maxBatchSize: 16, maxInputCharacters: 16000, encoding: 'second', fingerprint: 'fixture-second-v1' }),
+      async embed(request) { secondBatches++; return request.texts.map(() => [0, 1]) },
     })
     const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd)
     const sessionId = await seedSession(scaffold, await readFile(SESSION, 'utf8'), 'pdf-indexing-web-e2e')
@@ -60,7 +68,14 @@ it('shows per-PDF indexing progress and cancels and resumes through the shared t
     await column.locator('[data-files-entry="file"]').getByRole('button', { name, exact: true }).click()
     const reader = page.locator('.dsh-pdf-reader')
     await reader.waitFor({ state: 'visible' })
-    await reader.locator('.dsh-pdf-activity-trigger').click()
+    await openSidebarSection(reader, 'Search')
+    expect(await reader.getByRole('tabpanel', { name: 'Search', exact: true }).locator('.dsh-pdf-index-settings').count()).toBe(0)
+    await openSidebarSection(reader, 'Index')
+    const inventory = reader.getByRole('region', { name: 'Cached indexes', exact: true })
+    await inventory.getByText('This PDF has no cached index.', { exact: true }).waitFor()
+    expect(pending).toHaveLength(0)
+    await reader.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Index PDF', exact: true }).click()
+    await openIndexingTasks(reader)
     const tasks = reader.locator('.dsh-pdf-activity-popover')
     const progress = tasks.getByRole('progressbar', { name: `Read pages: ${name}`, exact: true })
     await progress.waitFor({ state: 'visible' })
@@ -73,9 +88,9 @@ it('shows per-PDF indexing progress and cancels and resumes through the shared t
     await tasks.getByRole('button', { name: `Cancel indexing: ${name}`, exact: true }).click()
     await tasks.getByText('Indexing cancelled', { exact: true }).waitFor()
     await expect.poll(() => pending[0]!.signal.aborted).toBe(true)
-    // Search owns manual preparation; task notifications own progress and cancellation.
-    await openSidebarSection(reader, 'Search')
-    const manual = reader.locator('.dsh-pdf-search-indexing').getByRole('button', { name: /^(Index PDF|Update index|Resume indexing)$/ })
+    // The Index tab owns manual preparation; task notifications report progress.
+    await openSidebarSection(reader, 'Index')
+    const manual = reader.locator('.dsh-pdf-index-settings').getByRole('button', { name: /^(Index PDF|Update index|Resume indexing)$/ })
     await expect.poll(() => manual.isEnabled()).toBe(true)
     await manual.click()
     await expect.poll(() => pending.length).toBe(2)
@@ -87,8 +102,9 @@ it('shows per-PDF indexing progress and cancels and resumes through the shared t
     pending[1]!.complete()
     await tasks.getByText('Index ready', { exact: true }).waitFor()
     expect(pending).toHaveLength(2)
-    await expect.poll(() => manual.textContent()).toBe('Update index')
-    await expect.poll(() => manual.isEnabled()).toBe(true)
+    await inventory.getByText('Reusable', { exact: true }).waitFor()
+    await expect.poll(() => manual.count()).toBe(0)
+    expect(await reader.getByRole('button', { name: 'Rebuild index', exact: true }).isEnabled()).toBe(true)
     // Another resource Session opens the same bytes with its own working-copy
     // identity. It must reuse the completed resident index, even without a new
     // embedding reply being made available by this fixture.
@@ -101,22 +117,51 @@ it('shows per-PDF indexing progress and cancels and resumes through the shared t
     await column.locator('[data-files-state="tree"]').waitFor({ state: 'visible' })
     await column.locator('[data-files-reload]').click()
     await column.locator('[data-files-entry="file"]').getByRole('button', { name, exact: true }).click()
-    await openSidebarSection(reader, 'Search')
-    await expect.poll(() => manual.textContent()).toBe('Update index')
-    if (!await tasks.isVisible()) await reader.locator('.dsh-pdf-activity-trigger').click()
-    await tasks.getByText('Index ready', { exact: true }).waitFor()
+    await openSidebarSection(reader, 'Index')
+    const rows = inventory.getByRole('listitem')
+    const row = rows.filter({ hasText: 'Reusable' })
+    await row.getByText('Reusable', { exact: true }).waitFor()
+    expect(await row.getByText('Page 1–3', { exact: true }).count()).toBe(1)
     expect(pending).toHaveLength(2)
-    await page.clock.install()
-    await page.clock.fastForward(60_000)
-    expect(await tasks.locator('.dsh-pdf-indexing-status[data-tone="success"]').count()).toBe(1)
-    await reader.locator('.dsh-pdf-activity-trigger').click()
-    await reader.locator('.dsh-pdf-activity-trigger').click()
-    expect(await tasks.getByText('Index ready', { exact: true }).isVisible()).toBe(true)
+    async function selectModel(id: string) {
+      await openSettings(page, 'en')
+      await settings.getByRole('button', { name: 'PDF', exact: true }).click()
+      await settings.getByRole('combobox', { name: 'Semantic search engine', exact: true }).selectOption(id)
+      await expect.poll(() => scaffold.ctx.settings.describe().find(row => row.ns === 'pdf-reader')?.value).toMatchObject({ embeddingEngine: id })
+      await expect.poll(() => settings.locator('.dsh-pdf-settings-save-status').textContent()).toMatch(/^Settings are up to date/)
+      await page.keyboard.press('Escape')
+    }
+    await selectModel('fixture.second')
+    await rows.getByText('The selected embedding model has changed.', { exact: true }).waitFor()
+    expect(secondBatches).toBe(0)
+    await manual.click()
+    await row.getByText('Reusable', { exact: true }).waitFor()
+    expect(await rows.count()).toBe(2)
+    expect(secondBatches).toBe(1)
+    await selectModel('fixture.indexing')
+    const obsolete = rows.filter({ hasText: 'Incompatible' })
+    await expect.poll(() => obsolete.textContent()).toContain('second')
+    expect(await row.getByText('Reusable', { exact: true }).isVisible()).toBe(true)
+    await obsolete.getByRole('button', { name: 'Delete index', exact: true }).click()
+    const removeSecond = obsolete.getByRole('group', { name: /Confirm deletion.*second.*Page 1–3/ })
+    await removeSecond.getByRole('button', { name: 'Confirm deletion', exact: true }).click()
+    await expect.poll(() => rows.count()).toBe(1)
+    expect(await row.getByText('Reusable', { exact: true }).isVisible()).toBe(true)
+    expect(secondBatches).toBe(1)
+    await row.getByRole('button', { name: 'Delete index', exact: true }).click()
+    await row.getByRole('button', { name: 'Cancel', exact: true }).click()
+    expect(await row.getByText('Reusable', { exact: true }).isVisible()).toBe(true)
+    await row.getByRole('button', { name: 'Delete index', exact: true }).click()
+    await row.getByRole('button', { name: 'Confirm deletion', exact: true }).click()
+    await inventory.getByText('This PDF has no cached index.', { exact: true }).waitFor()
+    await inventory.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await inventory.getByText('This PDF has no cached index.', { exact: true }).waitFor()
+    expect(pending).toHaveLength(2)
     expect(tripwire.pageErrors).toEqual([])
-  } finally { for (const task of pending) task.complete(); unregister?.(); await browser?.close(); await scaffold.close() }
+  } finally { for (const task of pending) task.complete(); unregisterSecond?.(); unregister?.(); await browser?.close(); await scaffold.close() }
 })
 
-it('keeps indexing controls in search and shares dismissible task notifications across Readers through the real Client API', async () => {
+it('keeps indexing controls in the Index tab and shares dismissible task notifications across Readers through the real Client API', async () => {
   const browser = await launchBrowser()
   try {
     const page = await browser.newPage({ viewport: { width: 1180, height: 800 } })
@@ -133,7 +178,7 @@ it('keeps indexing controls in search and shares dismissible task notifications 
       } } }))
     const fixture = indexingFixture(page)
     const first = page.locator('[data-reader-view="first"]')
-    const search = first.locator('.dsh-pdf-search-indexing')
+    const search = first.locator('.dsh-pdf-index-settings')
     expect(await first.locator('.dsh-pdf-toolbar-index').count()).toBe(0)
     await search.getByRole('button', { name: 'Index PDF', exact: true }).click()
     await expect.poll(fixture.calls).toEqual([{ action: 'start', sessionId: 'session-a', documentId: 'alpha' }])
@@ -152,7 +197,8 @@ it('keeps indexing controls in search and shares dismissible task notifications 
     await saveIndexingControlsShot(page, 'indexing-ready')
     await task.getByRole('button', { name: 'Close notification: alpha.pdf', exact: true }).click()
     expect(await first.locator('[data-status-id="indexing:alpha"]').count()).toBe(0)
-    await expect.poll(() => search.getByRole('button', { name: 'Update index', exact: true }).textContent()).toBe('Update index')
+    await expect.poll(() => search.getByRole('button', { name: 'Rebuild index', exact: true }).isEnabled()).toBe(true)
+    expect(await search.getByRole('button', { name: 'Update index', exact: true }).count()).toBe(0)
     const beforeRepublish = await fixture.revision()
     await fixture.republish()
     await expect.poll(fixture.revision).not.toBe(beforeRepublish)
@@ -163,8 +209,8 @@ it('keeps indexing controls in search and shares dismissible task notifications 
     const mirror = page.locator('[data-reader-view="mirror"]')
     await openIndexingTasks(mirror)
     expect(await mirror.locator('[data-status-id="indexing:alpha"]').count()).toBe(0)
-    await mirror.locator('.dsh-pdf-search-indexing').getByRole('button', { name: 'Update index', exact: true }).click()
-    await expect.poll(async () => (await fixture.calls()).at(-1)).toEqual({ action: 'start', sessionId: 'session-a', documentId: 'alpha' })
+    await mirror.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Rebuild index', exact: true }).click()
+    await expect.poll(async () => (await fixture.calls()).at(-1)).toEqual({ action: 'rebuild', sessionId: 'session-a', documentId: 'alpha' })
     await openIndexingTasks(mirror)
     const mirrorTask = mirror.locator('[data-status-id="indexing:alpha"]')
     await mirrorTask.getByRole('progressbar', { name: 'Read pages: alpha.pdf', exact: true }).waitFor()
@@ -200,8 +246,11 @@ it('keeps indexing controls in search and shares dismissible task notifications 
     expect(diagnosticBounds.every(button => button.inside && button.readable), JSON.stringify(diagnosticBounds)).toBe(true)
     await page.keyboard.press('Escape')
     await page.setViewportSize({ width: 1180, height: 800 })
-    await mirrorTask.getByRole('button', { name: 'Retry indexing: alpha.pdf', exact: true }).click()
-    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['start', 'cancel', 'resume', 'start', 'resume'])
+    expect(await mirrorTask.getByRole('button', { name: /Retry indexing/ }).count()).toBe(0)
+    if (await mirror.locator('.dsh-pdf-activity-trigger').getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape')
+    await mirror.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Retry indexing', exact: true }).click()
+    await openIndexingTasks(mirror)
+    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['start', 'cancel', 'resume', 'rebuild', 'resume'])
     await fixture.publish('ready')
     await mirrorTask.getByRole('button', { name: 'Close notification: alpha.pdf', exact: true }).click()
     await fixture.show('first')
@@ -242,7 +291,7 @@ it('keeps task cards compact with nested diagnostic actions, keyboard dismissal 
       await page.mouse.move(0, page.viewportSize()!.height - 1)
       await card.screenshot({ path: join(directory, `${name}.png`) })
     }
-    await reader.locator('.dsh-pdf-search-indexing').getByRole('button', { name: 'Index PDF', exact: true }).click()
+    await reader.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Index PDF', exact: true }).click()
     await openIndexingTasks(reader)
     await card.getByRole('button', { name: 'Cancel indexing: alpha.pdf', exact: true }).waitFor()
     expect(await close.count()).toBe(0)
@@ -297,23 +346,24 @@ it('keeps task cards compact with nested diagnostic actions, keyboard dismissal 
     await close.click()
     await card.waitFor({ state: 'detached' })
     expect(await activity.evaluate(element => element === element.ownerDocument.activeElement)).toBe(true)
-    expect(await reader.locator('.dsh-pdf-search-indexing').getByRole('button', { name: 'Update index', exact: true }).isEnabled()).toBe(true)
+    expect(await reader.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Rebuild index', exact: true }).isEnabled()).toBe(true)
 
     await page.setViewportSize({ width: 1180, height: 800 })
-    await reader.locator('.dsh-pdf-search-indexing').getByRole('button', { name: 'Update index', exact: true }).click()
+    await reader.locator('.dsh-pdf-index-settings').getByRole('button', { name: 'Rebuild index', exact: true }).click()
     await fixture.publish('failed')
     await openIndexingTasks(reader)
-    await card.getByRole('button', { name: 'Retry indexing: alpha.pdf', exact: true }).waitFor()
+    await card.getByText('Indexing failed', { exact: true }).waitFor()
+    expect(await card.getByRole('button', { name: /Retry indexing/ }).count()).toBe(0)
     expect(await close.count()).toBe(0)
     expect(await more.isVisible()).toBe(true)
-    expect(await card.getByRole('button').count(), 'only Resume and More are visible after failure').toBe(2)
+    expect(await card.getByRole('button').count(), 'diagnostics remain available after failure').toBe(1)
     await saveCard('failed')
     expect(await fixture.errors()).toEqual([])
     expect(tripwire.pageErrors).toEqual([])
   } finally { await browser.close() }
 })
 
-it('keeps indexing actions reachable in the short search panel and hides manual commands when semantic indexing is disabled', async () => {
+it('keeps indexing actions reachable in the short Index panel and hides manual commands when semantic indexing is disabled', async () => {
   const browser = await launchBrowser()
   try {
     const page = await browser.newPage({ viewport: { width: 640, height: 320 } })
@@ -321,23 +371,36 @@ it('keeps indexing actions reachable in the short search panel and hides manual 
     await mountIndexingControls(page)
     const fixture = indexingFixture(page)
     const reader = page.locator('[data-reader-view="first"]')
-    const search = reader.locator('.dsh-pdf-search-indexing')
+    const search = reader.locator('.dsh-pdf-index-settings')
     const start = search.getByRole('button', { name: 'Index PDF', exact: true })
-    await start.click()
+    await start.scrollIntoViewIfNeeded()
     const bounds = await start.evaluate(element => {
-      const button = element.getBoundingClientRect(), panel = element.closest('.dsh-pdf-search-panel')!.getBoundingClientRect()
+      const button = element.getBoundingClientRect(), panel = element.closest('.dsh-pdf-index-panel')!.getBoundingClientRect()
       return { inside: button.left >= panel.left && button.right <= panel.right && button.top >= panel.top && button.bottom <= panel.bottom }
     })
     expect(bounds.inside).toBe(true)
+    await start.click()
     // Settings actions must also fit the true minimum drawer width. Their
     // complete labels can wrap instead of widening the shared scrollport.
     const sidebar = reader.locator('.dsh-pdf-sidebar')
     await sidebar.locator('.dsh-pdf-sidebar-divider').press('Home')
     await sidebar.evaluate(element => Promise.allSettled(element.getAnimations({ subtree: true }).map(animation => animation.finished)))
-    const scroll = reader.locator('.dsh-pdf-search-panel > .dsh-pdf-panel-scroll')
-    expect(await scroll.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
-    const settingsActions = search.locator('.dsh-pdf-index-secondary-actions button')
-    expect(await settingsActions.count()).toBe(2)
+    const scroll = reader.locator('.dsh-pdf-index-panel > .dsh-pdf-panel-scroll')
+    const pageProgress = scroll.getByRole('progressbar', { name: 'Read pages: alpha.pdf', exact: true })
+    expect(await pageProgress.getAttribute('value')).toBe('1')
+    expect(await pageProgress.getAttribute('max')).toBe('3')
+    expect(await scroll.getByRole('progressbar', { name: 'Indexed passages: alpha.pdf', exact: true }).count()).toBe(1)
+    const overflow = await scroll.evaluate(element => {
+      const right = element.getBoundingClientRect().right
+      return { width: element.scrollWidth - element.clientWidth, elements: [...element.querySelectorAll('*')]
+        .filter(child => child.getBoundingClientRect().right > right + 1).map(child => child.className) }
+    })
+    expect(overflow.width, JSON.stringify(overflow.elements)).toBeLessThanOrEqual(1)
+    const disclosure = search.locator('.dsh-pdf-index-content-disclosure')
+    expect(await disclosure.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false)
+    await disclosure.locator('summary').press('Enter')
+    const settingsActions = search.getByRole('button', { name: 'Use current defaults', exact: true })
+    expect(await settingsActions.isVisible()).toBe(true)
     const settingsBounds = await settingsActions.evaluateAll(buttons => buttons.map(button => {
       const box = button.getBoundingClientRect(), viewport = button.closest('.dsh-pdf-panel-scroll')!.getBoundingClientRect()
       return { fits: box.left >= viewport.left - 1 && box.right <= viewport.right + 1,
@@ -380,10 +443,10 @@ it('keeps document index settings readable, aligned and keyboard usable in light
     const fixture = indexingFixture(page)
     const reader = page.locator('[data-reader-view="first"]')
     const sidebar = reader.locator('.dsh-pdf-sidebar')
-    const settings = reader.locator('.dsh-pdf-search-indexing')
+    const settings = reader.locator('.dsh-pdf-index-settings')
     const separator = sidebar.getByRole('separator')
-    const help = settings.locator('.dsh-pdf-index-help')
-    const helpSummary = help.getByText('Indexing details', { exact: true })
+    const disclosure = settings.locator('.dsh-pdf-index-content-disclosure')
+    const summary = disclosure.locator('summary')
     const previewDirectory = process.env.DSH_PDF_INDEXING_PREVIEW_DIR
     if (previewDirectory) await mkdir(previewDirectory, { recursive: true })
 
@@ -404,6 +467,9 @@ it('keeps document index settings readable, aligned and keyboard usable in light
         await expect.poll(() => sidebar.getAttribute('style')).toContain(`--pdf-sidebar-width: ${width}px`)
         await sidebar.evaluate(element => Promise.allSettled(element.getAnimations({ subtree: true }).map(animation => animation.finished)))
 
+        expect(await disclosure.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false)
+        await summary.press('Enter')
+        expect(await settings.getByRole('checkbox', { name: 'Text recognition (OCR)', exact: true }).isVisible()).toBe(true)
         const primary = settings.locator('.dsh-pdf-index-primary-action')
         await primary.scrollIntoViewIfNeeded()
         const layout = await settings.evaluate(element => {
@@ -428,7 +494,8 @@ it('keeps document index settings readable, aligned and keyboard usable in light
           }
           return {
             overflow: scroll.scrollWidth - scroll.clientWidth,
-            aligned: Math.abs(optionBox.left - buttonBox.left) <= 1 && Math.abs(optionBox.right - buttonBox.right) <= 1,
+            optionsFit: optionBox.left >= viewport.left - 1 && optionBox.right <= viewport.right + 1
+              && buttonBox.left >= viewport.left - 1 && buttonBox.right <= viewport.right + 1,
             splitWords,
             controlsFit: controls.every(control => {
               const box = control.getBoundingClientRect()
@@ -437,7 +504,7 @@ it('keeps document index settings readable, aligned and keyboard usable in light
           }
         })
         expect(layout.overflow, JSON.stringify({ dark, width, layout })).toBeLessThanOrEqual(1)
-        expect(layout.aligned, JSON.stringify({ dark, width, layout })).toBe(true)
+        expect(layout.optionsFit, JSON.stringify({ dark, width, layout })).toBe(true)
         expect(layout.controlsFit, JSON.stringify({ dark, width, layout })).toBe(true)
         expect(layout.splitWords, JSON.stringify({ dark, width, layout })).toEqual([])
 
@@ -449,15 +516,10 @@ it('keeps document index settings readable, aligned and keyboard usable in light
         expect((await fixture.calls()).at(-1)).toEqual({ action: 'configure', sessionId: 'session-a', documentId: 'alpha' })
         expect((await fixture.calls()).slice(before).some(call => call.action !== 'configure')).toBe(false)
 
-        await helpSummary.focus()
-        const wasOpen = await help.evaluate(element => (element as HTMLDetailsElement).open)
-        await page.keyboard.press('Enter')
-        await expect.poll(() => help.evaluate(element => (element as HTMLDetailsElement).open)).toBe(!wasOpen)
-        await page.keyboard.press('Space')
-        await expect.poll(() => help.evaluate(element => (element as HTMLDetailsElement).open)).toBe(wasOpen)
-        if (wasOpen) await helpSummary.press('Enter')
-        await helpSummary.evaluate(element => (element as HTMLElement).blur())
-        await reader.locator('.dsh-pdf-search-panel > .dsh-pdf-panel-scroll').evaluate(element => { element.scrollTop = 0 })
+        await summary.press('Space')
+        expect(await disclosure.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false)
+        await summary.evaluate(element => (element as HTMLElement).blur())
+        await reader.locator('.dsh-pdf-index-panel > .dsh-pdf-panel-scroll').evaluate(element => { element.scrollTop = 0 })
         await page.mouse.move(0, 0)
         if (previewDirectory) await sidebar.screenshot({ path: join(previewDirectory,
           `index-settings-${dark ? 'dark' : 'light'}-${width}.png`) })
@@ -465,6 +527,49 @@ it('keeps document index settings readable, aligned and keyboard usable in light
     }
     expect(await fixture.errors()).toEqual([])
     expect(tripwire.pageErrors).toEqual([])
+  } finally { await browser.close() }
+})
+
+it('keeps the reusable model and its actions legible in a narrow Chinese index panel', async () => {
+  const browser = await launchBrowser()
+  try {
+    const page = await browser.newPage({ viewport: { width: 1040, height: 750 }, deviceScaleFactor: 2 })
+    await mountIndexingControls(page, { language: 'zh', pageCount: 326 })
+    const reader = page.locator('[data-reader-view="first"]')
+    const panel = reader.locator('.dsh-pdf-index-panel')
+    await indexingFixture(page).publish('ready')
+    const row = panel.getByRole('listitem').filter({ hasText: 'Qwen3-Embedding-0.6B-8bit' })
+    await row.getByText('可以复用', { exact: true }).waitFor()
+    expect(await row.textContent()).toContain('326')
+    expect(await row.textContent()).toContain('OCR')
+    expect(await panel.getByRole('button', { name: '更新索引' }).count()).toBe(0)
+    const rebuild = panel.getByRole('button', { name: '重建索引', exact: true })
+    expect(await rebuild.isEnabled()).toBe(true)
+    const remove = row.getByRole('button', { name: /^删除/ })
+    const refresh = panel.getByRole('button', { name: '刷新', exact: true })
+    const disclosure = panel.locator('.dsh-pdf-index-content-disclosure')
+    const icons = [refresh.locator('svg'), remove.locator('svg'), disclosure.locator('summary svg')]
+    for (const icon of icons) expect(await icon.isVisible()).toBe(true)
+    await remove.press('Enter')
+    const confirmation = row.getByRole('group', { name: /Qwen3-Embedding-0.6B-8bit/ })
+    expect(await confirmation.textContent()).toContain('326')
+    await confirmation.getByRole('button', { name: '取消', exact: true }).press('Escape')
+    await expect.poll(() => remove.evaluate(button => button === document.activeElement)).toBe(true)
+    await remove.evaluate(button => button.blur())
+    expect(await disclosure.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false)
+    const scroll = panel.locator('.dsh-pdf-panel-scroll')
+    await scroll.evaluate(element => { element.scrollTop = 0 })
+    expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
+    const clip = await panel.evaluate(element => {
+      const box = element.getBoundingClientRect()
+      const bottom = element.querySelector('.dsh-pdf-index-settings')!.getBoundingClientRect().bottom
+      return { x: box.left, y: box.top, width: box.width, height: Math.min(box.height, bottom - box.top + 20) }
+    })
+    const directory = process.env.DSH_PDF_INDEXING_PREVIEW_DIR
+    if (directory) {
+      await mkdir(directory, { recursive: true })
+      await page.screenshot({ path: join(directory, 'index-ready-zh.png'), clip })
+    }
   } finally { await browser.close() }
 })
 
@@ -477,44 +582,48 @@ it('saves only document content switches across mirror views without starting wo
     await mountIndexingControls(page)
     const fixture = indexingFixture(page)
     const first = page.locator('[data-reader-view="first"]')
-    const settings = first.locator('.dsh-pdf-search-indexing')
+    const settings = first.locator('.dsh-pdf-index-settings')
     await fixture.publish('ready')
-    await expect.poll(() => settings.getByRole('button', { name: 'Update index', exact: true }).isEnabled()).toBe(true)
+    await expect.poll(() => settings.getByRole('button', { name: 'Rebuild index', exact: true }).isEnabled()).toBe(true)
+    await settings.locator('.dsh-pdf-index-content-disclosure > summary').press('Enter')
     expect(await settings.getByRole('combobox').count()).toBe(0)
     expect(await settings.getByRole('checkbox').count()).toBe(2)
     await settings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).check()
     await expect.poll(fixture.calls).toEqual([{ action: 'configure', sessionId: 'session-a', documentId: 'alpha' }])
-    await settings.getByText('Settings saved for this PDF.', { exact: true }).waitFor()
+    await expect.poll(() => settings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(true)
     expect(await first.locator('[data-status-id="indexing:alpha"][data-tone="success"]').count()).toBe(1)
     await fixture.publish('cancelled')
 
     await fixture.show('other-document')
-    const another = page.locator('[data-reader-view="other-document"] .dsh-pdf-search-indexing')
+    const another = page.locator('[data-reader-view="other-document"] .dsh-pdf-index-settings')
+    await another.locator('.dsh-pdf-index-content-disclosure > summary').press('Enter')
     expect(await another.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(false)
     expect(await another.getByRole('combobox').count()).toBe(0)
     await fixture.show('mirror')
     const mirror = page.locator('[data-reader-view="mirror"]')
-    const mirrorSettings = mirror.locator('.dsh-pdf-search-indexing')
+    const mirrorSettings = mirror.locator('.dsh-pdf-index-settings')
+    await mirrorSettings.locator('.dsh-pdf-index-content-disclosure > summary').press('Enter')
     expect(await mirrorSettings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(true)
     expect(await mirrorSettings.getByRole('combobox').count()).toBe(0)
     await mirrorSettings.getByRole('button', { name: 'Resume indexing', exact: true }).click()
     await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume'])
-    await mirrorSettings.getByText('Settings saved for this PDF.', { exact: true }).waitFor()
+    await expect.poll(() => mirrorSettings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isEnabled()).toBe(true)
     await fixture.publish('ready')
-    await mirrorSettings.getByRole('button', { name: 'Update index', exact: true }).click()
-    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'start'])
+    await mirrorSettings.getByRole('button', { name: 'Rebuild index', exact: true }).click()
+    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'rebuild'])
     await fixture.publish('ready')
-    await mirrorSettings.getByText('Settings saved for this PDF.', { exact: true }).waitFor()
+    await expect.poll(() => mirrorSettings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isEnabled()).toBe(true)
     await mirrorSettings.getByRole('checkbox', { name: 'Text recognition (OCR)', exact: true }).uncheck()
-    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'start', 'configure'])
+    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'rebuild', 'configure'])
     expect(await mirrorSettings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(true)
     await mirrorSettings.getByRole('button', { name: 'Use current defaults', exact: true }).click()
-    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'start', 'configure', 'defaults'])
+    await expect.poll(async () => (await fixture.calls()).map(call => call.action)).toEqual(['configure', 'resume', 'rebuild', 'configure', 'defaults'])
     expect(await mirrorSettings.getByRole('checkbox', { name: 'Text recognition (OCR)', exact: true }).isChecked()).toBe(true)
     expect(await mirrorSettings.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(false)
 
     await fixture.show('other-session')
-    const other = page.locator('[data-reader-view="other-session"] .dsh-pdf-search-indexing')
+    const other = page.locator('[data-reader-view="other-session"] .dsh-pdf-index-settings')
+    await other.locator('.dsh-pdf-index-content-disclosure > summary').press('Enter')
     expect(await other.getByRole('checkbox', { name: 'Image descriptions', exact: true }).isChecked()).toBe(false)
     expect(await other.getByRole('combobox').count()).toBe(0)
     expect(await fixture.errors()).toEqual([])

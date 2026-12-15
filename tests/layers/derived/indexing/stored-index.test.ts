@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { digest, encodeCachedVector, type CachedRetrievalPage } from '../../../../src/layers/derived/indexing/cache.ts'
 import { chunkRetrievalPage } from '../../../../src/layers/derived/content/retrieval/text.ts'
-import { buildIndexPageEntries, createVolatileIndexStore, readIndexHead, readIndexPage, readIndexSummary,
+import { buildIndexPageEntries, readIndexHead, readIndexPage, readIndexSummary,
   storedIndexHeadKey, storedIndexPageKey, summarizeIndexPage, type StoredIndexPage } from '../../../../src/layers/derived/indexing/stored-index.ts'
+import { createVolatileIndexStore } from '../../../../src/layers/derived/storage/retrieval-store.ts'
 import type { RetrievalCache } from '../../../../src/layers/derived/indexing/types.ts'
 
 const key = 'a'.repeat(64), generation = '42d2d852-35d6-4d86-89c9-824c816e9320'

@@ -69,7 +69,7 @@ test('head publication serializes an older promotion with a concurrent forced ge
     },
   })
   const old = createRetrievalService(f.ports), newer = createRetrievalService(f.ports)
-  const first = old.search('reader', { documentId: 'document', query: 'evidence', mode: 'semantic' })
+  const first = old.prepare('reader', { documentId: 'document' })
   void first.catch(() => {})
   let second: Promise<void> | undefined
   try {
@@ -79,7 +79,7 @@ test('head publication serializes an older promotion with a concurrent forced ge
     await turn(); await turn()
     assert.equal(replacementPublished, false, 'head read/modify/write must use one transaction across runtime instances')
     releaseOld.release()
-    assert.equal((await first).status, 'complete')
+    await first
     await second
     assert.equal(f.head()?.active?.rebuildToken, 'newer-rebuild')
     assert.equal(f.head()?.pending, undefined)
@@ -102,7 +102,7 @@ test('an older seeded generation can finish without deleting a newer pending reb
     return texts.map(() => [1, 0])
   } })
   const old = createRetrievalService(f.ports), newer = createRetrievalService(f.ports)
-  const first = old.search('reader', { documentId: 'document', query: 'evidence', mode: 'semantic' })
+  const first = old.prepare('reader', { documentId: 'document' })
   void first.catch(() => {})
   let second: Promise<void> | undefined
   try {
@@ -113,7 +113,7 @@ test('an older seeded generation can finish without deleting a newer pending reb
     const pendingId = f.head()?.pending?.id
     assert.ok(pendingId)
     releaseOld.release()
-    assert.equal((await first).status, 'complete')
+    await first
     assert.equal(f.head()?.pending?.id, pendingId, 'publishing an accepted seed must preserve the newer pending head')
     assert.ok(f.head()?.active)
     releaseNew.release()
@@ -230,41 +230,27 @@ test('unrelated cache and Session metadata writes do not invalidate an immutable
   }
 })
 
-test('retrying only failure metadata during a semantic query preserves unchanged indexed evidence', { timeout: 5000 }, async () => {
-  const queryStarted = gate(), releaseQuery = gate()
-  let holdQuery = false
+test('incomplete retries retain checkpoints without ever exposing partial semantic evidence', async () => {
+  let queryCalls = 0
   const f = fixture({
     async read() { return { text: 'One durable searchable evidence paragraph.', source: 'pdf-text',
       failure: { code: 'pdf/index-image-unavailable' } } },
     async embed(texts, purpose) {
-      if (purpose === 'query' && holdQuery) {
-        holdQuery = false; queryStarted.release(); await releaseQuery.promise
-      }
+      if (purpose === 'query') queryCalls++
       return texts.map(() => [1, 0])
     },
   })
   const service = createRetrievalService(f.ports)
-  let query: ReturnType<typeof service.search> | undefined
   try {
-    const initial = await service.search('reader', { documentId: 'document', query: 'evidence', mode: 'semantic' })
-    assert.equal(initial.status, 'incomplete')
-    assert.equal(initial.coverage.failedPages[0]?.attempts, 1)
-    assert.equal(initial.chunks.length, 1, 'partial visual enrichment must retain searchable native evidence')
-    const generation = initial.indexGeneration
-    holdQuery = true
-    query = service.search('reader', { documentId: 'document', query: 'evidence', mode: 'semantic' })
-    void query.catch(() => {})
-    await queryStarted.promise
-    await assert.rejects(service.prepare('reader', { documentId: 'document' }), { code: 'pdf/retrieval-incomplete' })
-    assert.equal(f.reads(), 2, 'background preparation retries the page while query embedding is suspended')
-    releaseQuery.release()
-    const result = await query
-    assert.equal(result.status, 'incomplete')
-    assert.equal(result.indexGeneration, generation)
-    assert.deepEqual(result.chunks.map(chunk => chunk.text), initial.chunks.map(chunk => chunk.text))
-  } finally {
-    releaseQuery.release()
-    if (query) await Promise.allSettled([query])
-    await service.dispose()
-  }
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await assert.rejects(service.prepare('reader', { documentId: 'document' }), { code: 'pdf/retrieval-incomplete' })
+      const reads = f.reads()
+      const pending = f.head()?.pending?.id
+      assert.ok(pending)
+      await assert.rejects(service.search('reader', { documentId: 'document', query: 'evidence', mode: 'semantic' }), { code: 'pdf/index-not-ready' })
+      assert.equal(f.head()?.pending?.id, pending)
+      assert.equal(f.reads(), reads)
+      assert.equal(queryCalls, 0)
+    }
+  } finally { await service.dispose() }
 })

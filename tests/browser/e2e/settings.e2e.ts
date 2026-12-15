@@ -50,7 +50,7 @@ it('updates engine settings live when a contributor plugin loads and unloads, re
     expect(await pdfSettings.locator('textarea').count()).toBe(3)
     const rebuildIndex = settings.getByRole('button', { name: 'Clear all index caches', exact: true })
     await rebuildIndex.click()
-    await settings.getByText('Index cache cleared. Indexes rebuild in the background or when searched.', { exact: true }).waitFor()
+    await settings.getByText('Index cache cleared.', { exact: true }).waitFor()
     const embedding = settings.getByRole('combobox', { name: 'Semantic search engine', exact: true })
     await embedding.selectOption('local-qwen3-embedding')
     expect(await settings.getByRole('textbox', { name: 'Model revision', exact: true }).count()).toBe(0)

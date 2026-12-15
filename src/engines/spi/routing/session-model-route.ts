@@ -8,7 +8,12 @@ interface ModelSession {
 /** Resolve the current selection on Host without inspecting session messages. */
 export interface SessionModelRouteContext {
   sessionController: {
-    resolveAgent(sessionId: string): Promise<{ agent: { session: ModelSession } } | { error: unknown }>
+    resolveAgent(sessionId: string): Promise<{
+      agent: {
+        session: ModelSession
+        model?: { current(): SessionModelRoute | undefined }
+      }
+    } | { error: unknown }>
   }
   get(key: 'sessionProjections'): {
     stateOf(session: unknown, name: 'modelSelection'): { pending: SessionModelRoute | null } | undefined
@@ -31,6 +36,8 @@ export async function resolveSessionModel(ctx: SessionModelRouteContext, session
   signal?.throwIfAborted()
   if ('error' in resolved) throw new SessionModelRouteError('session-unavailable')
   if (configured) return { ...configured }
+  const active = resolved.agent.model?.current()
+  if (active) return { ...active }
   const session = resolved.agent.session
   const pending = ctx.get('sessionProjections')?.stateOf(session, 'modelSelection')?.pending
   if (pending) return { ...pending }

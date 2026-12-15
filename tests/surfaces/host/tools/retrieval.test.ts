@@ -379,6 +379,7 @@ test('Host index rebuild clears shared derived records while preserving document
   const unchanged = structuredClone(state.snapshot)
   const input = { documentId: 'document', query: 'atomic', mode: 'semantic' as const }
   try {
+    await retrieval.prepare(sessionId, { documentId: input.documentId }, signal)
     const before = await retrieval.search(sessionId, input, signal)
     assert.ok(records.size > 0)
     assert.equal(documentEmbeds, 1)
@@ -387,6 +388,8 @@ test('Host index rebuild clears shared derived records while preserving document
     await retrieval.rebuild()
     assert.equal(records.size, 0)
     assert.deepEqual(state.snapshot, unchanged)
+    await assert.rejects(retrieval.search(sessionId, input, signal), { code: 'pdf/index-not-ready' })
+    await retrieval.prepare(sessionId, { documentId: input.documentId }, signal)
     const after = await retrieval.search(sessionId, input, signal)
     assert.notEqual(after.indexGeneration, before.indexGeneration)
     assert.equal(documentEmbeds, 2)
@@ -491,11 +494,14 @@ test('service metadata updates rebuild warm vectors before querying and survive 
   let runtime = start()
   const input = { documentId: 'document', query: 'atomic', mode: 'semantic' as const }
   try {
+    await runtime.retrieval.prepare(sessionId, { documentId: input.documentId }, signal)
     const cold = await runtime.retrieval.search(sessionId, input, signal)
     const warm = await runtime.retrieval.search(sessionId, input, signal)
     assert.equal(warm.indexGeneration, cold.indexGeneration)
     assert.deepEqual(requests, [{ revision: 'A', purpose: 'document' }, { revision: 'A', purpose: 'query' }, { revision: 'A', purpose: 'query' }])
     revision = 'B'; discoveryTime += 2000
+    await assert.rejects(runtime.retrieval.search(sessionId, input, signal), { code: 'pdf/index-not-ready' })
+    await runtime.retrieval.prepare(sessionId, { documentId: input.documentId }, signal)
     const changed = await runtime.retrieval.search(sessionId, input, signal)
     assert.notEqual(changed.indexGeneration, warm.indexGeneration)
     assert.deepEqual(requests.slice(3), [{ revision: 'B', purpose: 'document' }, { revision: 'B', purpose: 'query' }])
@@ -536,10 +542,11 @@ test('a mismatched embedding result identity cannot produce retrieval evidence',
   const embed = registry.embed.bind(registry)
   registry.embed = async (...args) => {
     const result = await embed(...args)
-    return { ...result, model: { ...result.model, fingerprint: 'unexpected-model' } }
+    return args[0].purpose === 'query' ? { ...result, model: { ...result.model, fingerprint: 'unexpected-model' } } : result
   }
   const { retrieval, state } = adapterFixture({ embeddings: registry, settings: fixtureSettings })
   try {
+    await retrieval.prepare(sessionId, { documentId: 'document' }, signal)
     await assert.rejects(retrieval.search(sessionId, { documentId: 'document', query: 'atomic', mode: 'hybrid' }, signal),
       { code: 'pdf/stale-reader' })
     assert.equal(state.savedReferences, 0)
@@ -573,6 +580,7 @@ test('a provider callback cannot change the working copy between result validati
     }
   }
   try {
+    await retrieval.prepare(sessionId, { documentId: 'document' }, signal)
     await assert.rejects(retrieval.search(sessionId, { documentId: 'document', query: 'atomic', mode: 'hybrid' }, signal),
       { code: 'pdf/stale-reader', message: 'PDF changed while resolving retrieval results' })
     assert.equal(state.savedReferences, 0)
@@ -598,6 +606,14 @@ test('hybrid tools reuse original evidence for shared-draft annotation and ackno
   const run = (name: string, input: unknown, owner = agent) => tools.get(name)!.execute(input, { agent: owner, signal })
   try {
     const opened = await run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
+    const scoped = { documentId: opened.documentId, fromPage: 2, maxPages: 1 }
+    await retrieval.prepare(sessionId, scoped, signal)
+    const isSearchable = async (scope: object) => ((await run('pdf_status', scope)) as { capabilities: { semanticSearch: boolean } }).capabilities.semanticSearch
+    assert.equal(await isSearchable({ documentId: opened.documentId }), false)
+    assert.equal(await isSearchable(scoped), true)
+    const scopedResult = await run('pdf_semantic_search', { ...scoped, query: 'all-or-nothing rollback' }) as { candidates: { page: number }[] }
+    assert.deepEqual([...new Set(scopedResult.candidates.map(hit => hit.page))], [2])
+    await retrieval.prepare(sessionId, { documentId: opened.documentId }, signal)
     const status = await run('pdf_status', { documentId: opened.documentId }) as { capabilities: { semanticSearch: boolean } }
     assert.equal(status.capabilities.semanticSearch, true)
     const input = { documentId: opened.documentId, query: 'all-or-nothing rollback', topK: 2 }

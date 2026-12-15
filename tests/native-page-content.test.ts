@@ -129,6 +129,12 @@ test('real image-only PDF becomes local OCR page content, searchable evidence an
           assert.ok(span.rectPdf[0] >= 0 && span.rectPdf[1] >= 0 && span.rectPdf[2] <= 400 && span.rectPdf[3] <= 200)
           assert.ok(span.endUtf16 > span.startUtf16)
         }
+        if (!reopened) {
+          await assert.rejects(retrieval.search(sessionId, { documentId: opened.id, query: ocrToken!, mode: 'semantic' }, signal),
+            { code: 'pdf/index-not-ready' })
+          assert.equal(queryVectors, 0)
+          await retrieval.prepare(sessionId, { documentId: opened.id }, signal)
+        }
         for (const mode of ['lexical', 'semantic'] as const) {
           const result = await retrieval.search(sessionId, { documentId: opened.id, query: ocrToken!, mode }, signal)
           assert.equal(result.status, 'complete')

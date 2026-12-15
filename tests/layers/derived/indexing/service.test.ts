@@ -203,7 +203,7 @@ test('failed preparation retains incomplete page progress instead of reporting f
   } finally { await f.service.dispose() }
 })
 
-test('preparation and foreground searches share one in-flight indexing step without duplicate extraction or document embeddings', async () => {
+test('a semantic query cannot join, advance or expose an in-flight manual preparation', async () => {
   const e = embedding(), f = fixture({ provider: e.provider, limits: { pagesPerStep: 1 } })
   const entered = deferred<void>(), gate = deferred<void>(), originalRead = f.ports.pages.read
   f.ports.pages.read = async (...args) => {
@@ -211,16 +211,23 @@ test('preparation and foreground searches share one in-flight indexing step with
     return originalRead(...args)
   }
   try {
+    for (const mode of ['auto', 'hybrid', 'semantic'] as const) {
+      await assert.rejects(f.service.search('session', { ...baseInput, mode }), { code: 'pdf/index-not-ready' })
+    }
+    assert.equal(f.stored.size, 0)
     const preparing = f.service.prepare('session', { documentId: 'doc' })
     await entered.promise
-    const searching = f.service.search('session', { ...baseInput, mode: 'semantic' })
+    const before = structuredClone(f.stored)
+    await assert.rejects(f.service.search('session', { ...baseInput, mode: 'semantic' }), { code: 'pdf/index-not-ready' })
+    assert.deepEqual(f.stored, before)
+    assert.equal(e.calls.length, 0)
     gate.resolve()
-    await Promise.all([preparing, searching])
+    await preparing
+    const result = await f.service.search('session', { ...baseInput, mode: 'semantic', fromPage: 2, maxPages: 1 })
+    assert.equal(result.coverage.totalPages, 1)
+    assert.deepEqual(result.chunks.map(chunk => chunk.page), [2])
     assert.deepEqual(f.reads, [1, 2, 3])
-    const embedded = e.calls.filter(call => call.purpose === 'document').flatMap(call => call.texts)
-    assert.equal(embedded.length, 3)
-    assert.equal(new Set(embedded).size, 3)
-    assert.equal((await f.service.search('session', { ...baseInput, mode: 'semantic' })).status, 'complete')
+    assert.deepEqual(e.calls.filter(call => call.purpose === 'document').flatMap(call => call.texts).length, 3)
   } finally { gate.resolve(); await f.service.dispose() }
 })
 
@@ -238,8 +245,8 @@ for (const maxConcurrentQueries of [8, 2]) {
       if (id === 'b') await b.promise
       return { text: `${id} cat`, source: 'pdf-text' }
     }
-    const first = f.service.search('session', { ...baseInput, documentId: 'a', mode: 'semantic' })
-    const second = f.service.search('session', { ...baseInput, documentId: 'b', mode: 'semantic' })
+    const first = f.service.search('session', { ...baseInput, documentId: 'a', mode: 'lexical' })
+    const second = f.service.search('session', { ...baseInput, documentId: 'b', mode: 'lexical' })
     void first.catch(() => undefined); void second.catch(() => undefined)
     try {
       await entered.promise
@@ -269,7 +276,7 @@ test('cancelling a preparation waiting for capacity does not wait for or cancel 
     foregroundSignal = signal; entered.resolve(); await gate.promise
     return { text: 'cat', source: 'pdf-text' }
   }
-  const foreground = f.service.search('foreground', { ...baseInput, mode: 'semantic' })
+  const foreground = f.service.search('foreground', { ...baseInput, mode: 'lexical' })
   void foreground.catch(() => undefined)
   try {
     await entered.promise
@@ -287,7 +294,7 @@ test('rebuild cancels a preparation waiting for query capacity before draining t
   const e = embedding(), f = fixture({ provider: e.provider, text: ['cat'], limits: { maxConcurrentJobs: 1, maxConcurrentQueries: 1 } })
   const entered = deferred<void>(), gate = deferred<void>()
   f.ports.pages.read = async () => { entered.resolve(); await gate.promise; return { text: 'cat', source: 'pdf-text' } }
-  const foreground = f.service.search('foreground', { ...baseInput, mode: 'semantic' })
+  const foreground = f.service.search('foreground', { ...baseInput, mode: 'lexical' })
   const foregroundCancelled = assert.rejects(foreground, { code: 'pdf/cancelled' })
   try {
     await entered.promise
@@ -301,7 +308,7 @@ test('rebuild cancels a preparation waiting for query capacity before draining t
   } finally { gate.resolve(); await f.service.dispose() }
 })
 
-test('cancelling preparation does not cancel a foreground subscriber to its shared indexing step', async () => {
+test('cancelling preparation does not cancel another manual subscriber to its shared indexing step', async () => {
   const e = embedding(), f = fixture({ provider: e.provider, text: ['A cat is here.'] })
   const entered = deferred<void>(), gate = deferred<void>(), originalRead = f.ports.pages.read
   let buildSignal!: AbortSignal
@@ -314,14 +321,15 @@ test('cancelling preparation does not cancel a foreground subscriber to its shar
     const preparing = f.service.prepare('session', { documentId: 'doc' }, controller.signal, value => { progress.push(value) })
     const cancelled = assert.rejects(preparing, { name: 'AbortError' })
     await entered.promise
-    const searching = f.service.search('session', { ...baseInput, mode: 'semantic' })
+    const second = f.service.prepare('session', { documentId: 'doc' })
     await turn()
     controller.abort()
     await cancelled
     const cancelledProgress = [...progress]
     assert.equal(buildSignal.aborted, false)
     gate.resolve()
-    assert.equal((await searching).status, 'complete')
+    await second
+    assert.equal((await f.service.search('session', baseInput)).status, 'complete')
     assert.deepEqual(f.reads, [1])
     assert.deepEqual(progress, cancelledProgress, 'the cancelled subscriber must not receive later shared progress')
   } finally { gate.resolve(); await f.service.dispose() }
@@ -474,6 +482,7 @@ test('semantic and hybrid require an embedding provider and auto reports lexical
 test('semantic retrieval encodes query and documents separately and supports paraphrases', async () => {
   const e = embedding()
   const { service } = fixture({ provider: e.provider })
+  await service.prepare('session', { documentId: 'doc' })
   const result = await finish(service, { ...baseInput, query: 'feline', mode: 'semantic', topK: 1 })
   assert.equal(result.chunks.length, 1); assert.match(result.chunks[0].text, /cat/)
   assert.equal(result.effectiveMode, 'semantic')
@@ -481,26 +490,28 @@ test('semantic retrieval encodes query and documents separately and supports par
   assert.ok(e.calls.some(call => call.purpose === 'document'))
 })
 
-test('embedding work is bounded across continuations and no partial vector ranking escapes', async () => {
+test('manual preparation bounds embedding batches and queries never advance a partial index', async () => {
   const e = embedding(); e.provider.maxBatchSize = 1
   const { service } = fixture({ provider: e.provider, limits: { embeddingBatchesPerStep: 1 } })
-  const first = await service.search('session', baseInput)
-  assert.equal(first.coverage.indexedPages, 3); assert.equal(first.coverage.embeddedChunks, 1)
-  assert.equal(first.status, 'building'); assert.deepEqual(first.chunks, [])
-  assert.equal(e.calls.length, 1)
-  const second = await service.search('session', { ...baseInput, cursor: first.nextCursor })
-  assert.equal(second.coverage.embeddedChunks, 2); assert.equal(second.status, 'building')
-  const last = await service.search('session', { ...baseInput, cursor: second.nextCursor })
-  assert.equal(last.status, 'complete'); assert.equal(last.effectiveMode, 'hybrid')
+  const occurrence = {}
+  for (let i = 1; i <= 3; i++) {
+    assert.equal(await service.prepareSlice('session', { documentId: 'doc' }, undefined, undefined, occurrence), i === 3)
+    assert.equal(e.calls.length, i)
+    if (i < 3) await assert.rejects(service.search('session', baseInput), { code: 'pdf/index-not-ready' })
+  }
+  assert.equal((await service.search('session', baseInput)).effectiveMode, 'hybrid')
+  assert.equal(e.calls.at(-1)?.purpose, 'query')
 })
 
 test('saved byte changes re-extract page text but reuse unchanged document vectors', async () => {
   const e = embedding()
   const f = fixture({ provider: e.provider })
+  await f.service.prepare('session', { documentId: 'doc' })
   const first = await finish(f.service)
   const documentCalls = e.calls.filter(call => call.purpose === 'document').length
   f.state.document.sourceDigest = 'saved-bytes'
   f.state.document.contentVersion = 'saved-content'
+  await f.service.prepare('session', { documentId: 'doc' })
   const after = await finish(f.service)
   assert.notEqual(first.indexGeneration, after.indexGeneration)
   assert.equal(f.reads.length, 6)
@@ -510,13 +521,14 @@ test('saved byte changes re-extract page text but reuse unchanged document vecto
 
 test('durable data survives restart and corrupted structure requires explicit repair without bypassing document authorization', async () => {
   const e = embedding(), f = fixture({ provider: e.provider })
+  await f.service.prepare('session', { documentId: 'doc' })
   await finish(f.service); await f.service.dispose()
   const warm = createRetrievalService(f.ports)
   try { await finish(warm); assert.equal(f.reads.length, 3) } finally { await warm.dispose() }
   for (const key of f.stored.keys()) f.stored.set(key, { arbitrary: 'invalid' })
   const repaired = createRetrievalService(f.ports)
   try {
-    await assert.rejects(repaired.search('session', baseInput), { code: 'pdf/index-storage-corrupt' })
+    await assert.rejects(repaired.search('session', baseInput), { code: 'pdf/index-not-ready' })
     assert.equal(f.reads.length, 3, 'corruption must not silently discard the complete index and start expensive model work')
     await repaired.prepare('session', { documentId: 'doc', rebuild: true, rebuildToken: 'repair-corrupt-structure' })
     assert.equal((await finish(repaired)).status, 'complete')
@@ -537,6 +549,7 @@ test('positioned paragraphs rank and persist independently without widening thei
   f.ports.pages.read = async () => { reads++; return { text, source: 'pdf-text', paragraphBreaks } }
   try {
     const input = { documentId: 'doc', query: 'feline', mode: 'semantic' as const, topK: 1 }
+    await f.service.prepare('session', { documentId: 'doc' })
     const result = await finish(f.service, input)
     assert.equal(result.coverage.totalChunks, 3)
     assert.equal(result.coverage.embeddedChunks, 3)
@@ -676,6 +689,7 @@ test('OCR, empty pages and extraction quality warnings remain distinct from visu
 
 test('engine replacement during asynchronous embedding invalidates the result', async () => {
   const e = embedding(); const f = fixture({ provider: e.provider })
+  await f.service.prepare('session', { documentId: 'doc' })
   const original = e.provider.embed
   e.provider.embed = async (...args) => {
     const result = await original(...args)
@@ -689,7 +703,7 @@ test('invalid embedding vectors cannot enter ranking or persistent vector cache'
   for (const vector of [[0, 0], [NaN, 1], [1]]) {
     const e = embedding(); e.provider.embed = async texts => texts.map(() => vector)
     const f = fixture({ provider: e.provider })
-    await assert.rejects(f.service.search('session', baseInput), { code: 'pdf/retrieval-invalid-vector' })
+    await assert.rejects(f.service.prepare('session', { documentId: 'doc' }), { code: 'pdf/retrieval-invalid-vector' })
     assert.equal([...f.stored.values()].filter(value => Array.isArray(value)
       || value !== null && typeof value === 'object' && 'encoding' in value && value.encoding === 'float32-le-base64').length, 0)
   }
@@ -704,6 +718,7 @@ test('session cancellation and disposal abort active query embeddings and reject
       return original(...args)
     }
     const f = fixture({ provider: e.provider })
+    await f.service.prepare('session', { documentId: 'doc' })
     const pending = f.service.search('session', baseInput)
     await started.promise
     if (action === 'dispose') f.service.dispose(); else f.service.cancelSession('session')
@@ -744,6 +759,7 @@ test('empty-page coverage and extraction warnings also consume the bounded index
 test('provider input bounds determine chunk sizes without silent truncation', async () => {
   const e = embedding(); e.provider.maxInputCharacters = 128
   const f = fixture({ provider: e.provider, text: ['cat '.repeat(120)] })
+  await f.service.prepare('session', { documentId: 'doc' })
   const result = await finish(f.service)
   assert.ok(result.coverage.totalChunks > 1)
   assert.ok(e.calls.flatMap(call => call.texts).every(text => text.length <= 128))
@@ -760,15 +776,17 @@ test('offline automatic retrieval is explicitly lexical and recovery invalidates
   await assert.rejects(f.service.search('session', { ...baseInput, mode: 'hybrid' }), { code: 'pdf/retrieval-engine-unavailable' })
   online = true
   await assert.rejects(f.service.search('session', { ...baseInput, cursor: offline.nextCursor }), { code: 'pdf/stale-reader' })
+  await f.service.prepare('session', { documentId: 'doc' })
   assert.equal((await finish(f.service)).effectiveMode, 'hybrid')
 })
 
-test('same model re-registered with another lifetime invalidates its cursor but reuses valid vectors', async () => {
+test('same model re-registered with another lifetime invalidates its results but reuses valid vectors', async () => {
   const e = embedding(); e.provider.generation = 'registration-1'
   const f = fixture({ provider: e.provider, limits: { pagesPerStep: 1 } })
+  await f.service.prepare('session', { documentId: 'doc' })
   const first = await f.service.search('session', baseInput)
   f.state.provider = { ...e.provider, generation: 'registration-2' }
-  await assert.rejects(f.service.search('session', { ...baseInput, cursor: first.nextCursor }), { code: 'pdf/stale-reader' })
+  assert.throws(() => f.service.validate('session', first), { code: 'pdf/stale-reader' })
   const complete = await finish(f.service)
   assert.equal(complete.status, 'complete')
   assert.equal(e.calls.filter(call => call.purpose === 'document').flatMap(call => call.texts).length, 3)
@@ -831,6 +849,7 @@ test('authoritative index storage failures stop admission instead of silently re
 
 test('completed-index query embeddings obey query admission limits and recover capacity', async () => {
   const e = embedding(); const f = fixture({ provider: e.provider, limits: { maxConcurrentQueries: 1 } })
+  await f.service.prepare('session', { documentId: 'doc' })
   await finish(f.service)
   const gate = deferred<void>(); const started = deferred<void>(); const original = e.provider.embed
   e.provider.embed = async (...args) => {
@@ -847,6 +866,7 @@ test('completed-index query embeddings obey query admission limits and recover c
 
 test('an index awaiting query embedding is not evicted by another index admission', async () => {
   const e = embedding(); const f = fixture({ provider: e.provider, limits: { maxIndexes: 1 } })
+  await f.service.prepare('session', { documentId: 'doc' })
   await finish(f.service)
   const gate = deferred<void>(); const started = deferred<void>(); const original = e.provider.embed
   e.provider.embed = async (...args) => {
@@ -855,7 +875,7 @@ test('an index awaiting query embedding is not evicted by another index admissio
   }
   const first = f.service.search('session', baseInput)
   await started.promise
-  await assert.rejects(f.service.search('session', { ...baseInput, fromPage: 2 }), { code: 'pdf/retrieval-indexes-budget' })
+  await assert.rejects(f.service.prepare('session', { documentId: 'doc', fromPage: 2 }), { code: 'pdf/retrieval-indexes-budget' })
   gate.resolve()
   assert.equal((await first).status, 'complete')
   assert.equal((await f.service.search('session', { ...baseInput, fromPage: 2 })).status, 'complete')
@@ -907,6 +927,7 @@ test('an abandoned indexing lease is held until its actual read promise settles'
 test('adapter result validation fences engine changes and session identity after core search returns', async () => {
   const e = embedding(); e.provider.generation = 'generation-1'
   const f = fixture({ provider: e.provider })
+  await f.service.prepare('session', { documentId: 'doc' })
   const result = await finish(f.service)
   assert.doesNotThrow(() => f.service.validate('session', result))
   assert.throws(() => f.service.validate('foreign', result), { code: 'pdf/stale-reader' })
@@ -948,8 +969,9 @@ test('dormant session result fences are bounded and expire conservatively', asyn
 test('rebuild expires all sessions, result fences and continuations, then rereads and reembeds the source', async () => {
   const e = embedding(), f = fixture({ provider: e.provider, limits: { pagesPerStep: 1 } })
   try {
+    await f.service.prepare('session', { documentId: 'doc' })
     const complete = await finish(f.service)
-    const progress = await f.service.search('another-session', { ...baseInput, fromPage: 2 })
+    const progress = await f.service.search('another-session', { ...baseInput, fromPage: 2, mode: 'lexical' })
     assert.ok(progress.nextCursor)
     const original = { ...f.state.document }, reads = f.reads.length
     const embeddings = e.calls.filter(call => call.purpose === 'document').length
@@ -959,7 +981,8 @@ test('rebuild expires all sessions, result fences and continuations, then reread
     assert.deepEqual(f.state.document, original, 'a rebuild changes no document or draft state')
     assert.throws(() => f.service.validate('session', complete), { code: 'pdf/stale-reader' })
     assert.throws(() => f.service.validate('another-session', progress), { code: 'pdf/stale-reader' })
-    await assert.rejects(f.service.search('another-session', { ...baseInput, cursor: progress.nextCursor }), { code: 'pdf/stale-reader' })
+    await assert.rejects(f.service.search('another-session', { ...baseInput, fromPage: 2, mode: 'lexical', cursor: progress.nextCursor }), { code: 'pdf/stale-reader' })
+    await f.service.prepare('session', { documentId: 'doc' })
     const fresh = await finish(f.service)
     assert.notEqual(fresh.indexGeneration, complete.indexGeneration)
     assert.equal(f.reads.length, reads + 3)

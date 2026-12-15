@@ -47,13 +47,13 @@
 
 `pdf_keyword_search` 搜索字面原文，`mode: "exact"` 区分大小写，显式 `mode: "normalized"` 折叠大小写和空白并保留原始偏移。`pdf_semantic_search` 用于概念、问题或不同表述；没有可用 embedding 引擎时报告不可用，不把关键词结果伪装成语义检索。语义索引复用统一 `PageContent` 的原生文字、OCR 文字及可选图像描述，并保留来源位置。图像描述对应整页 `visual-region`，不提供独立图表、表格或公式区域检测。
 
-开始语义搜索前，先用该 `documentId` 调用 `pdf_status`，仅在 `capabilities.semanticSearch` 为 `true` 时调用 `pdf_semantic_search`。为 `false` 时读取 `capabilityDetails.semanticSearch.reason`；引擎关闭、缺失或不可用时，组合 `pdf_keyword_search` 的相关词搜索与 `pdf_page_read` 的上下文阅读，并明确这是关键词检索和阅读判断，不能称为语义搜索结果。未经用户明确要求，不启用、切换或修改 embedding 引擎及其配置。`pdf_current` 的文档和页提示不代表语义搜索可用。
+开始语义搜索前，先用该 `documentId` 调用 `pdf_status`；限定页段时同时传入搜索所用的 `fromPage` 和 `maxPages`，仅在 `capabilities.semanticSearch` 为 `true` 时调用 `pdf_semantic_search`。为 `false` 时读取 `capabilityDetails.semanticSearch.reason`；缺少完整的兼容索引时，可以请用户在当前 PDF 的「索引」标签建立或继续；引擎或索引不可用时，组合 `pdf_keyword_search` 的相关词搜索与 `pdf_page_read` 的上下文阅读，并明确这是关键词检索和阅读判断，不能称为语义搜索结果。未经用户明确要求，不启用、切换或修改 embedding 引擎及其配置。`pdf_current` 的文档和页提示不代表语义搜索可用。
 
 索引配置、持久化、复用和恢复规则见[检索文档](retrieval.md)。工具消费对应文档的生效索引策略；索引及内容块身份不代替会话授权或证据引用。
 
-两种搜索首调传 `documentId`、`query` 和范围等初始参数。返回 `searchId` 与 `hasMore`；续调只传同一工具返回的 `{searchId}`。Host 保留查询、范围、版本和进度。未知／过期／错误工具的 ID 必须重新搜索。未完成覆盖不能据此断言无结果或唯一结果；相关检索处理完请求范围后对可用内容统一排名，局部失败时仍可能有候选。
+两种搜索首调传 `documentId`、`query` 和范围等初始参数。返回 `searchId` 与 `hasMore`；续调只传同一工具返回的 `{searchId}`。Host 保留查询、范围、版本和进度。未知／过期／错误工具的 ID 必须重新搜索。未完成覆盖不能据此断言无结果或唯一结果；语义检索只在完整索引的请求页段内统一排名。
 
-若可选 OCR／图像描述失败但已有有效原生或 OCR 文字，索引保留可用内容，返回 `status: incomplete` 和 `coverage.failedPages`，可以带排名候选。此时 `hasMore: false` 只表示没有后续构建步骤，不表示覆盖完整，也没有可继续的游标；不要重复续调。可通过继续／重试索引补齐失败步骤，源文件或计划变化时改用更新索引。不能宣称索引整体就绪。没有任何有效文字的失败页仍可重试；成功但空白的 OCR 输出不算失败。
+若 OCR 或图像描述失败，已完成的检查点可供侧栏手动继续或重试。没有完整可用索引时，工具返回原因；重建期间仍可查询覆盖该范围的兼容旧代次。成功但空白的 OCR 输出不算失败。
 
 语义结果的 `coverage.qualityWarnings` 按相同问题聚合：`message` 仅出现一次，`affectedPageCount` 是受影响页数，`candidatePages` 精确列出本次命中中受影响的页，`sampleOtherPages` 最多列出 8 个其他页，`omittedPageCount` 明确报告未列出的页数。最多返回 8 类警告，优先呈现影响当前候选的类型；更多类型以 `qualityWarningsOmitted` 汇总，不能把省略当作无问题。`complete` 表示请求范围的索引已完成且无失败页，不表示每个字符都已准确解码；字符缺失与 `failedPages` 的读取／预处理失败分别报告。质量信号按页统计，是否影响具体引文仍需结合原文核对。对相关页的关键文字或符号有疑问时用 `pdf_page_read` 补读，必要时用 `pdf_page_render` 视觉核对。
 

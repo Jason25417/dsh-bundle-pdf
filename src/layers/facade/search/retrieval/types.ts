@@ -1,3 +1,4 @@
+import type { PdfCachedIndex, PdfDocumentIndexPolicy } from '../../../../contracts/indexing.js'
 import type { RetrievalChunk } from '../../../derived/content/retrieval/text.js'
 import type { RetrievalCache, RetrievalPage } from '../../../derived/indexing/types.js'
 
@@ -15,6 +16,7 @@ export interface RetrievalDocument {
   pageCount: number
 }
 export interface RetrievalEmbedding {
+  modelName?: string
   /** Stable provider/model encoding identity, including revision and dimensions.
    * Excludes endpoint, credentials and transport limits. */
   fingerprint: string
@@ -45,6 +47,7 @@ export interface RetrievalPorts {
     indexIdentity?(sessionId: string): string
     read(sessionId: string, documentId: string, page: number, signal: AbortSignal): Promise<RetrievalPage>
   }
+  contentPolicy?(): PdfDocumentIndexPolicy
   cache?: RetrievalCache
   /** Host-only diagnostic observer, after caller authority is revalidated and before shared errors are sanitized. */
   onFailure?(sessionId: string, documentId: string, error: unknown): void
@@ -71,6 +74,8 @@ export type RetrievalPrepareInput = Pick<RetrievalInput, 'documentId' | 'fromPag
   rebuild?: boolean
   /** Stable attempt identity makes a forced rebuild resumable across retries. */
   rebuildToken?: string
+  /** Host-only cancellation fence called before any index head can be opened. */
+  onIndexKey?(key: string): void
 }
 /** Observable work counts, separate from task completion and document authority. */
 export interface RetrievalProgress {
@@ -109,7 +114,17 @@ export interface RetrievalResult {
   chunks: (RetrievalChunk & { score: number })[]
   nextCursor?: string
 }
+export interface RetrievalInventory {
+  indexes: PdfCachedIndex[]
+  currentKey?: string
+  reusableKey?: string
+  unavailableReason?: 'engine-unavailable'
+}
 export interface RetrievalService {
+  inspectIndexes(sessionId: string, documentId: string, signal: AbortSignal,
+    scope?: Pick<RetrievalInput, 'fromPage' | 'maxPages'>, available?: boolean): Promise<RetrievalInventory>
+  deleteIndex(sessionId: string, documentId: string, indexId: string, signal: AbortSignal,
+    beforeDelete?: (currentKey?: string) => Promise<void>, available?: boolean): Promise<void>
   /** Operational state only; never a document access or engine capability grant. */
   state(): 'ready' | 'rebuilding' | 'failed' | 'disposed'
   prepare(sessionId: string, input: RetrievalPrepareInput, signal?: AbortSignal,
@@ -120,6 +135,7 @@ export interface RetrievalService {
   search(sessionId: string, input: RetrievalInput, signal?: AbortSignal): Promise<RetrievalResult>
   /** Revalidate after adapter awaits, including reference issuance; never an authorization grant. */
   validate(sessionId: string, result: RetrievalResult): void
+  verifyResultOwner(sessionId: string, result: RetrievalResult, signal: AbortSignal): Promise<void>
   cancelSession(sessionId: string): void
   /** Invalidate active searches and derived caches; later searches rebuild on demand. */
   rebuild(): Promise<void>

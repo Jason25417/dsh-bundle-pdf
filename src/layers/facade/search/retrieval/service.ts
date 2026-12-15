@@ -1,23 +1,26 @@
 import { measureIndexOperation } from '../../../../shared/indexing-performance-runtime.js'
 import { randomUUID } from 'node:crypto'
 import { fatalContentError } from '../../../document/content/index.js'
-import { digest, validVector, RETRIEVAL_EXTRACTION_VERSION } from '../../../derived/indexing/cache.js'
-import { RETRIEVAL_TEXT_VERSION, type RetrievalChunk } from '../../../derived/content/retrieval/text.js'
+import type { StoredIndexCatalogMetadata } from '../../../derived/indexing/types.js'
+import { digest, validVector } from '../../../derived/indexing/cache.js'
+import type { RetrievalChunk } from '../../../derived/content/retrieval/text.js'
 import { collapseRepresentations, hybridCandidates } from './ranking.js'
 import { encodeRetrievalCursor, parseRetrievalCursor, retrievalPrepareSchema, retrievalQuerySchema,
   type RetrievalPrepareScope, type RetrievalQuery } from './request.js'
 import { searchStoredIndex, type SearchPage } from './streaming-search.js'
-import { openIndexHead, promoteIndexHead } from '../../../derived/indexing/index-head.js'
-import { createVolatileIndexStore, readIndexPage, readIndexSummary,
+import { openIndexHead, openReadyIndexHead, promoteIndexHead } from '../../../derived/indexing/index-head.js'
+import { createVolatileIndexStore } from '../../../derived/storage/retrieval-store.js'
+import { readIndexPage, readIndexSummary,
   summarizeIndexPage, type StoredIndexHead, type StoredIndexPage, type IndexPageSummary } from '../../../derived/indexing/stored-index.js'
 import { createSharedRetrievalSource, type RetrievalBinding, type SharedRetrievalSource } from './shared-source.js'
 import { indexContentDigest, invalidDocumentIdentity, isContentDigest, providerIdentity, sameDocument } from './identity.js'
+import { catalogMetadata, chunkCharacters, indexRange, inspectRetrievalIndexes, persistentIndexKey, readCatalog, type IndexRange } from './catalog.js'
 import { readIndexPagePipeline } from './page-pipeline.js'
 import { embedIndexStep } from './embedding-pipeline.js'
 import type { RetrievalDocument, RetrievalEmbedding, RetrievalInput, RetrievalPorts, RetrievalPrepareInput, RetrievalProgress, RetrievalResult, RetrievalService } from './types.js'
 
 interface Index {
-  key: string; contentDigest: string; sourcePath?: string; pageCount: number; fromPage: number; toPage: number
+  key: string; documentPath: string; ownerLease?: string; contentDigest: string; sourcePath?: string; pageCount: number; fromPage: number; toPage: number
   generation: string; provider?: Pick<RetrievalEmbedding, 'dimensions' | 'maxBatchSize' | 'maxInputCharacters'>; selectionIdentity: string; extractionIdentity: string
   persistentKey: string; head: StoredIndexHead; pages: Map<number, IndexPageSummary>; nextPage: number
   chunkCount: number; embeddedCount: number; dataRevision: number
@@ -48,7 +51,8 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
   const limits = { pagesPerStep: 20, embeddingBatchesPerStep: 4, maxChunks: 20000, maxIndexes: 8,
     maxMemoryBytes: 64 * 1024 * 1024, maxConcurrentJobs: 2, maxConcurrentQueries: 8, ...ports.limits }
   for (const value of Object.values(limits)) if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid retrieval budget')
-  const storage = ports.cache ?? createVolatileIndexStore(limits.maxMemoryBytes)
+  const volatileStore = ports.cache ? undefined : createVolatileIndexStore(limits.maxMemoryBytes)
+  const storage = ports.cache ?? volatileStore!
   const indexes = new Map<string, Index>()
   const jobs = new Map<string, Job>()
   const queries = new Map<AbortController, string>()
@@ -61,6 +65,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
   const results = new WeakMap<RetrievalResult, {
     sessionId: string; lifetime: SessionLifetime; document: RetrievalDocument; selectionIdentity: string; extractionIdentity: string
     indexExtractionIdentity?: string
+    owner?: { key: string; lease: string; catalog: StoredIndexCatalogMetadata }
   }>()
   let disposed = false
   let rebuilding: Promise<void> | undefined
@@ -215,7 +220,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
     index.bytes += size(summary) - size(previous)
     reserve(index, 0)
   }
-  const characters = (index: { provider?: { maxInputCharacters?: number } }) => Math.min(1200, index.provider?.maxInputCharacters ?? 1200)
+  const characters = (index: { provider?: { maxInputCharacters?: number } }) => chunkCharacters(index.provider)
   async function loadPage(index: Index, page: number) {
     return readIndexPage(storage, index.persistentKey, index.generation, page, index.provider?.dimensions, characters(index))
   }
@@ -233,14 +238,17 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       summarize,
       notifyProgress,
       loadPage,
-      writeMany,
+      writeMany: entries => writeMany(index, entries),
     })
   }
 
-  async function writeMany(entries: readonly (readonly [string, unknown])[]): Promise<void> {
+  async function writeMany(index: Index, entries: readonly (readonly [string, unknown])[]): Promise<void> {
     if (!entries.length) return
     await measureIndexOperation('checkpoint-write', async () => {
-      if (storage.setMany) {
+      if (index.provider && storage.setIndexRecords) {
+        const owner = { key: index.persistentKey, generation: index.generation, documentPath: index.documentPath, ownerLease: index.ownerLease }
+        for (let offset = 0; offset < entries.length; offset += 256) await storage.setIndexRecords(owner, entries.slice(offset, offset + 256))
+      } else if (storage.setMany) {
         // Large pages may span backend batches. Keep the final header last so
         // an interrupted write never publishes dangling references.
         for (let offset = 0; offset < entries.length; offset += 256) await storage.setMany(entries.slice(offset, offset + 256))
@@ -261,7 +269,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       summarize,
       phase,
       notifyProgress,
-      writeMany,
+      writeMany: entries => writeMany(index, entries),
       fail,
     }, deadline)
   }
@@ -375,34 +383,36 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       if (signal.aborted) abort()
     })
   }
+  const contentPolicy = () => ports.contentPolicy?.() ?? { indexScanPages: false, indexImageDescriptions: false }
   async function getIndex(binding: RetrievalBinding,
     query: Pick<RetrievalQuery, 'documentId' | 'fromPage' | 'maxPages' | 'cursor'>,
     preferReady = false, rebuildToken?: string, onProgress?: (progress: RetrievalProgress) => void): Promise<Index> {
     const { document, provider, selectionIdentity } = binding
     const extractionIdentity = binding.indexExtractionIdentity ?? binding.extractionIdentity
-    if (!Number.isSafeInteger(document.pageCount) || document.pageCount < query.fromPage) throw fail('pdf/invalid-page', 'Requested page is outside the PDF')
-    const toPage = Math.min(document.pageCount, query.fromPage + (query.maxPages ?? document.pageCount) - 1)
-    const modelKey = provider ? provider.documentFingerprint ?? provider.fingerprint : 'lexical'
-    const contentKey = document.indexContentDigest
-      ? ['disk-index-v2-content', document.path, document.indexContentDigest] : ['disk-index-v1', document.sourceDigest]
-    const persistentKey = digest(JSON.stringify([...contentKey, document.pageCount,
-      query.fromPage, toPage, modelKey, RETRIEVAL_EXTRACTION_VERSION, RETRIEVAL_TEXT_VERSION, characters({ provider }), extractionIdentity]))
+    const range = indexRange(document.pageCount, query.fromPage, query.maxPages)
+    const { toPage } = range
+    const persistentKey = persistentIndexKey(binding, range)
     let result!: Index
     let reservedPin: (() => void) | undefined
     const task = opening.then(async () => {
       checkBinding(binding)
-      const opened = await openIndexHead(storage, {
+      const context = {
+        ...(provider ? { catalog: catalogMetadata(binding, range, contentPolicy()) } : {}),
         key: persistentKey, fromPage: query.fromPage, toPage, preferReady, rebuildToken,
         signal: binding.signal, check: () => checkBinding(binding),
-        onFailure: error => ports.onFailure?.(binding.sessionId, binding.document.id, error),
-      })
+        onFailure: (error: unknown) => ports.onFailure?.(binding.sessionId, binding.document.id, error),
+      }
+      const opened = provider && preferReady ? await openReadyIndexHead(storage, context)
+        : await openIndexHead(storage, context)
+      if (!opened) throw fail('pdf/index-not-ready', 'Build or resume this PDF index in the reader Index tab before searching.')
       reservedPin = opened.release
       checkBinding(binding)
       const { head, selected, created } = opened
-      const key = digest(JSON.stringify([persistentKey, selected.id, selectionIdentity]))
+      const key = digest(JSON.stringify([persistentKey, selected.id, selectionIdentity, ...(provider ? [document.path, opened.ownerLease] : [])]))
       let index = indexes.get(key)
+      const restore = !index || !!provider && preferReady && (!ready(index) || index.failures.size > 0)
       if (!index) {
-        index = { key, persistentKey, head, contentDigest: indexContentDigest(document),
+        index = { key, persistentKey, documentPath: document.path, ownerLease: opened.ownerLease, head, contentDigest: indexContentDigest(document),
           ...(document.indexContentDigest ? { sourcePath: document.path } : {}), pageCount: document.pageCount,
           fromPage: query.fromPage, toPage, generation: selected.id,
           provider: provider && { dimensions: provider.dimensions, maxBatchSize: provider.maxBatchSize,
@@ -414,6 +424,8 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
           release: reservedPin }
         reservedPin = undefined
         indexes.set(key, index)
+      }
+      if (restore) {
         const stop = observeProgress(index, binding.signal, onProgress)
         try {
           reserve(index, 0)
@@ -459,7 +471,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
   async function promote(index: Index, binding: RetrievalBinding): Promise<void> {
     if (!ready(index) || index.failures.size) return
     index.head = await promoteIndexHead(storage, {
-      key: index.persistentKey, generation: index.generation,
+      key: index.persistentKey, generation: index.generation, ownerLease: index.ownerLease, documentPath: index.provider ? index.documentPath : undefined,
       range: { fromPage: index.fromPage, toPage: index.toPage },
       signal: binding.signal, check: () => guard(index, binding),
       onFailure: error => ports.onFailure?.(binding.sessionId, binding.document.id, error),
@@ -474,8 +486,8 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
     }
     index.nextPage = Math.min(index.nextPage, page)
   }
-  async function* storedPages(index: Index, binding: RetrievalBinding): AsyncIterable<SearchPage> {
-    for (let page = index.fromPage; page <= index.toPage; page++) {
+  async function* storedPages(index: Index, binding: RetrievalBinding, scope: IndexRange): AsyncIterable<SearchPage> {
+    for (let page = scope.fromPage; page <= scope.toPage; page++) {
       const stored = await loadPage(index, page)
       guard(index, binding)
       const summary = index.pages.get(page)
@@ -498,7 +510,8 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       if (rebuilding) throw fail('pdf/retrieval-busy', 'PDF search indexes are being reset; retry shortly')
       if (rebuildFailed) throw fail('pdf/retrieval-cache-unavailable', 'PDF index reset failed; retry rebuilding the index before searching')
       if (preparations.size >= limits.maxConcurrentQueries) throw fail('pdf/retrieval-busy', 'Too many background PDF preparations are waiting; retry shortly')
-      const scope = retrievalPrepareSchema.parse(input)
+      const { onIndexKey, ...request } = input
+      const scope = retrievalPrepareSchema.parse(request)
       const controller = new AbortController()
       const abort = () => controller.abort(externalSignal?.reason ?? cancelled())
       externalSignal?.addEventListener('abort', abort, { once: true })
@@ -528,6 +541,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
           throw fail('pdf/retrieval-invalid-provider', 'Embedding provider has invalid dimensions or input limits')
         }
         const binding = bind(sessionId, scope.documentId, provider, selectionIdentity, signal, sessionLifetime(sessionId))
+        onIndexKey?.(persistentIndexKey(binding, indexRange(binding.document.pageCount, scope.fromPage, scope.maxPages)))
         const index = scope.rebuild ? await rebuildIndex(binding, scope, onProgress)
           : await getIndex(binding, scope, false, undefined, onProgress)
         index.users++; activeIndex = index
@@ -592,7 +606,58 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       }
   }
 
+  async function verifyResultOwner(sessionId: string, result: RetrievalResult, signal: AbortSignal): Promise<void> {
+    const fence = results.get(result)
+    if (!fence || !fence.lifetime.valid || fence.sessionId !== sessionId) throw stale()
+    const owner = fence.owner
+    if (!owner) return
+    const check = () => {
+      signal.throwIfAborted()
+      if (!fence.lifetime.valid || disposed) throw stale()
+    }
+    const opened = await openReadyIndexHead(storage, { key: owner.key, catalog: owner.catalog, signal, check })
+    try { if (!opened || opened.ownerLease !== owner.lease) throw stale('The cached PDF index was deleted during this search.') }
+    finally { opened?.release() }
+  }
+
   return {
+    verifyResultOwner,
+    async inspectIndexes(sessionId, documentId, signal, scope = {}, available = true) {
+      if (disposed) throw cancelled()
+      if (rebuilding || rebuildFailed) throw fail('pdf/retrieval-busy', 'PDF index cache reset is incomplete.')
+      const parsed = retrievalPrepareSchema.parse({ ...scope, documentId })
+      const selected = ports.embedding?.select(sessionId)
+      const binding = bind(sessionId, documentId, selected, providerIdentity(selected), signal, sessionLifetime(sessionId))
+      const range = indexRange(binding.document.pageCount, parsed.fromPage, parsed.maxPages)
+      return inspectRetrievalIndexes(storage, binding, range, contentPolicy(), available && !!selected, () => checkBinding(binding))
+    },
+    async deleteIndex(sessionId, documentId, indexId, signal, beforeDelete, available = true) {
+      if (!storage.deleteIndex) throw fail('pdf/index-storage-unavailable', 'This cache cannot delete an individual PDF index.')
+      if (disposed) throw cancelled()
+      const selected = ports.embedding?.select(sessionId)
+      const binding = bind(sessionId, documentId, selected, providerIdentity(selected), signal, sessionLifetime(sessionId))
+      const whole = indexRange(binding.document.pageCount, 1)
+      const { entries, currentKey } = await readCatalog(storage, binding, whole, contentPolicy(), available && !!selected, () => checkBinding(binding))
+      const entry = entries.get(indexId)
+      if (!entry) throw fail('pdf/unknown-index', 'No such cached index belongs to this PDF.')
+      await beforeDelete?.(currentKey)
+      checkBinding(binding)
+      const targets = [...indexes.values()].filter(index => index.persistentKey === indexId &&
+        index.documentPath === binding.document.path && index.ownerLease === entry.ownerLease)
+      const pending = targets.flatMap(index => {
+        const job = jobs.get(index.key)
+        if (!job) return []
+        job.controller.abort(cancelled())
+        return [job.promise]
+      })
+      await Promise.allSettled(pending)
+      checkBinding(binding)
+      await storage.deleteIndex(binding.document.path, indexId, entry.ownerLease)
+      for (const index of targets) if (indexes.get(index.key) === index) {
+        indexes.delete(index.key); index.release()
+      }
+      checkBinding(binding)
+    },
     state() { return disposed ? 'disposed' : rebuilding ? 'rebuilding' : rebuildFailed ? 'failed' : 'ready' },
     async prepare(sessionId, input, signal, onProgress) { await prepare(sessionId, input, signal, onProgress, false) },
     prepareSlice(sessionId, input, signal, onProgress, occurrence) { return prepare(sessionId, input, signal, onProgress, true, occurrence) },
@@ -629,7 +694,16 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
         }
         const effectiveMode = query.mode === 'auto' ? (provider ? 'hybrid' : 'lexical') : query.mode
         const binding = bind(sessionId, query.documentId, provider, selectionIdentity, signal, lifetime)
-        const index = await getIndex(binding, query, true)
+        const range = indexRange(binding.document.pageCount, query.fromPage, query.maxPages)
+        let covering = range
+        if (provider) {
+          const inventory = await inspectRetrievalIndexes(storage, binding, range, contentPolicy(), true, () => checkBinding(binding))
+          const match = inventory.indexes.find(row => row.id === inventory.reusableKey)
+          if (!match && query.cursor) throw stale()
+          if (!match) throw fail('pdf/index-not-ready', 'Build or resume this PDF index in the reader Index tab before searching.')
+          covering = match
+        }
+        const index = await getIndex(binding, { ...query, fromPage: covering.fromPage, maxPages: covering.toPage - covering.fromPage + 1 }, true)
         index.users++; activeIndex = index
         const bindingHash = digest(JSON.stringify([sessionId, lifetime.id, binding.document,
           ...(binding.extractionIdentity ? [binding.extractionIdentity] : [])]))
@@ -643,28 +717,32 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
           if (cursor.query !== queryHash) throw fail('pdf/invalid-window', 'PDF search parameters do not match its saved progress; start a new search')
         }
         guard(index, binding)
-        if (!ready(index)) {
+        if (provider && (!ready(index) || index.failures.size)) throw fail('pdf/index-not-ready', 'The PDF index is incomplete. Resume or rebuild it before searching.')
+        if (!provider && !ready(index)) {
           await joinStep(index, binding)
         }
         guard(index, binding)
         const available = ready(index)
         const complete = available && !index.failures.size
-        if (complete) await promote(index, binding)
+        if (!provider && complete) await promote(index, binding)
+        const pages = [...index.pages].filter(([page]) => page >= range.fromPage && page <= range.toPage)
         const result: RetrievalResult = {
           status: complete ? 'complete' : (available || index.nextPage > index.toPage) && index.failures.size ? 'incomplete' : 'building',
           requestedMode: query.mode, effectiveMode, ...(query.mode === 'auto' && !provider ? { fallbackReason: 'embedding-engine-unavailable' } : {}),
-          indexGeneration: index.generation, document: { ...binding.document }, scope: { fromPage: index.fromPage, toPage: index.toPage },
-          coverage: { indexedPages: index.pages.size, totalPages: index.toPage - index.fromPage + 1,
-            noTextPages: [...index.pages].filter(([, page]) => page.noText).map(([page]) => page),
-            ocrPages: [...index.pages].filter(([, page]) => page.ocr).map(([page]) => page),
-            imageDescriptionPages: [...index.pages].filter(([, page]) => page.descriptions).map(([page]) => page), failedPages: [...index.failures.values()].map(value => ({ ...value })),
-            qualityWarnings: [...index.pages].filter(([, page]) => page.warnings.length).map(([page, summary]) => ({ page, warnings: [...summary.warnings] })),
-            embeddedChunks: index.embeddedCount, totalChunks: index.chunkCount,
-            visual: [...index.pages.values()].some(page => page.descriptions) ? 'image-descriptions' : 'not-indexed' },
+          indexGeneration: index.generation, document: { ...binding.document }, scope: range,
+          coverage: { indexedPages: pages.length, totalPages: range.toPage - range.fromPage + 1,
+            noTextPages: pages.filter(([, page]) => page.noText).map(([page]) => page),
+            ocrPages: pages.filter(([, page]) => page.ocr).map(([page]) => page),
+            imageDescriptionPages: pages.filter(([, page]) => page.descriptions).map(([page]) => page), failedPages: [...index.failures.values()].map(value => ({ ...value })),
+            qualityWarnings: pages.filter(([, page]) => page.warnings.length).map(([page, summary]) => ({ page, warnings: [...summary.warnings] })),
+            embeddedChunks: pages.reduce((n, [, page]) => n + page.embedded, 0), totalChunks: pages.reduce((n, [, page]) => n + page.chunks, 0),
+            visual: pages.some(([, page]) => page.descriptions) ? 'image-descriptions' : 'not-indexed' },
           chunks: [],
         }
         results.set(result, { sessionId, lifetime, document: { ...binding.document }, selectionIdentity,
-          extractionIdentity: binding.extractionIdentity, indexExtractionIdentity: binding.indexExtractionIdentity })
+          extractionIdentity: binding.extractionIdentity, indexExtractionIdentity: binding.indexExtractionIdentity,
+          ...(index.ownerLease ? { owner: { key: index.persistentKey, lease: index.ownerLease,
+            catalog: catalogMetadata(binding, covering, contentPolicy()) } } : {}) })
         if (!available) {
           result.nextCursor = encodeRetrievalCursor({ version: 2, key: index.key, generation: index.generation,
             binding: bindingHash, query: queryHash })
@@ -683,7 +761,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
           if (embedded.length !== 1 || !validVector(embedded[0], provider.dimensions)) throw fail('pdf/retrieval-invalid-vector', 'Embedding provider returned an invalid query vector')
           queryVector = embedded[0]
         }
-        const candidates = await searchStoredIndex({ pages: () => storedPages(index, binding),
+        const candidates = await searchStoredIndex({ pages: () => storedPages(index, binding, range),
           query: query.query, terms: query.terms, mode: effectiveMode, queryVector,
           limit: Math.max(30, query.topK * 8), signal, check })
         const [lexical, vectors] = collapseRepresentations([candidates.lexical, candidates.semantic], candidates.chunks)
@@ -691,6 +769,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
           : (effectiveMode === 'semantic' ? vectors : lexical).slice(0, query.topK)
         const chunksById = new Map(candidates.chunks.map(chunk => [chunk.id, chunk]))
         result.chunks = ranked.map(hit => ({ ...chunksById.get(hit.chunkId)!, score: hit.score }))
+        await verifyResultOwner(sessionId, result, signal)
         guard(index, binding)
         return result
       } finally {
@@ -769,6 +848,7 @@ export function createRetrievalService(ports: RetrievalPorts): RetrievalService 
       for (const index of retiredIndexes) index.release()
       for (const index of indexes.values()) index.release()
       indexes.clear()
+      await volatileStore?.dispose()
     },
   }
 }

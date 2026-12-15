@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { sameDocument } from './retrieval/identity.js'
 import { createRetrievalService } from './retrieval/service.js'
 import type { RetrievalInput, RetrievalPrepareInput, RetrievalProgress, RetrievalEmbedding, RetrievalResult } from './retrieval/types.js'
 import type { RetrievalCache } from '../../derived/indexing/types.js'
@@ -58,6 +59,7 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
   }
   const snapshot = (sessionId: string, id: string) => {
     const current = workspaces.readSnapshot(sessionId, id)
+    if (current.document.encrypted) throw Object.assign(new Error('Protected PDFs cannot use persistent search indexes.'), { code: 'pdf/document-protected' })
     if (current.conflict) throw Object.assign(new Error('PDF source has changed; resolve the conflict before retrieval.'), { code: 'pdf/stale-reader' })
     return { id: current.id, path: current.path, sourceDigest: hash(current.bytes),
       ...(current.document.indexContentDigest ? { indexContentDigest: current.document.indexContentDigest } : {}),
@@ -83,7 +85,7 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
     try {
       const model = registry.describe(binding)
       return { configuration, registry,
-        backend: { fingerprint: model.fingerprint, generation: registry.generation(binding),
+        backend: { modelName: model.model, fingerprint: model.fingerprint, generation: registry.generation(binding),
         // Providers own encoding identity; raw connection configuration only fences live work.
         documentFingerprint: createHash('sha256')
           .update(JSON.stringify([binding.engineId, model.documentFingerprint ?? model.fingerprint])).digest('hex'),
@@ -109,9 +111,9 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
         },
       } }
     } catch (error) {
-      if (error instanceof EmbeddingError && ['disabled', 'engine-unavailable', 'not-configured'].includes(error.code)) {
+      if (error instanceof EmbeddingError && ['disabled', 'engine-unavailable', 'not-configured', 'invalid-request'].includes(error.code)) {
         const reason = error.code === 'disabled' ? 'The selected embedding engine is disabled.'
-          : error.code === 'not-configured' ? 'The selected embedding engine needs configuration in PDF settings.'
+          : error.code === 'not-configured' || error.code === 'invalid-request' ? 'The selected embedding engine needs configuration in PDF settings.'
             : 'The selected embedding engine is not installed or is no longer available.'
         return { reason: `${reason} pdf_keyword_search remains available.` }
       }
@@ -125,6 +127,10 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
   const imageEvidence = createImageEvidenceRegistry(workspaces, references)
   const service = createRetrievalService({ documents: { snapshot, retain: options.retain }, cache: options.cache, limits: options.limits,
     onFailure: options.onFailure,
+    contentPolicy: () => {
+      const settings = options.settings?.() ?? defaultSettings
+      return { indexScanPages: settings.indexScanPages ?? true, indexImageDescriptions: settings.indexImageDescriptions ?? false }
+    },
     embedding: { select }, pages: { ...(options.content ? { identity: options.content.identity,
       ...(options.content.indexIdentity ? { indexIdentity: options.content.indexIdentity } : {}) } : {}), async read(sessionId, id, page, signal) {
       if (options.content) return projectPageContent(await options.content.read(sessionId, id, page, signal))
@@ -141,7 +147,7 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
         : state === 'rebuilding' ? 'PDF search indexes are being reset. Retry semantic search shortly; pdf_keyword_search remains available.'
           : 'PDF retrieval is unloading; pdf_keyword_search remains available.' }
   }
-  async function availability(sessionId: string, signal: AbortSignal, documentId?: string) {
+  async function engineAvailability(sessionId: string, signal: AbortSignal, documentId?: string) {
     signal.throwIfAborted()
     const operation = operationalAvailability()
     if (operation) return operation
@@ -175,7 +181,8 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
     try {
       signal.throwIfAborted()
       await options.freshSource?.(sessionId, input.documentId, signal, 'indexing')
-      const ready = await availability(sessionId, signal, input.documentId)
+      snapshot(sessionId, input.documentId)
+      const ready = await engineAvailability(sessionId, signal, input.documentId)
       if (ready.status !== 'available') {
         throw Object.assign(new Error(ready.reason), { code: 'pdf/retrieval-engine-unavailable' })
       }
@@ -187,8 +194,56 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
       return complete
     } finally { release?.() }
   }
+  async function inspectIndexes(sessionId: string, documentId: string, signal: AbortSignal,
+    scope?: Pick<RetrievalInput, 'fromPage' | 'maxPages'>) {
+    signal.throwIfAborted()
+    const release = await options.retain?.(sessionId, documentId, signal)
+    try {
+      await options.freshSource?.(sessionId, documentId, signal)
+      const source = snapshot(sessionId, documentId)
+      const engine = await engineAvailability(sessionId, signal, documentId)
+      if (engine.status === 'available') await options.content?.prepare(sessionId, signal, documentId)
+      const inventory = await service.inspectIndexes(sessionId, documentId, signal, scope, engine.status === 'available')
+      if (engine.status === 'available') await options.content?.verify(sessionId, signal)
+      await options.freshSource?.(sessionId, documentId, signal)
+      signal.throwIfAborted()
+      if (!sameDocument(source, snapshot(sessionId, documentId))) throw Object.assign(new Error('PDF changed while inspecting cached indexes.'), { code: 'pdf/stale-reader' })
+      return { ...inventory, ...(engine.status === 'unavailable' ? { engineReason: engine.reason } : {}) }
+    } finally { release?.() }
+  }
+  async function availability(sessionId: string, signal: AbortSignal, documentId?: string,
+    scope?: Pick<RetrievalInput, 'fromPage' | 'maxPages'>) {
+    if (!documentId) return engineAvailability(sessionId, signal)
+    const inventory = await inspectIndexes(sessionId, documentId, signal, scope)
+    if (inventory.reusableKey) return { status: 'available' as const }
+    const reason = inventory.indexes.find(row => row.id === inventory.currentKey)?.reason
+      ?? inventory.indexes[0]?.reason
+    const reasons = {
+      'document-changed': 'The PDF source has changed.',
+      'model-changed': 'The selected embedding model differs from the cached index.',
+      'content-settings-changed': 'The PDF content indexing settings have changed.',
+      damaged: 'The PDF index is damaged.',
+      incomplete: 'The PDF index is incomplete.',
+    }
+    const detail = reason && reason in reasons ? reasons[reason as keyof typeof reasons] : 'No complete, compatible index covers this PDF.'
+    return { status: 'unavailable' as const, reason: inventory.engineReason
+      ?? `${detail} Build or resume its index in the reader Index tab; pdf_keyword_search remains available.` }
+
+  }
   return {
-    availability,
+    availability, inspectIndexes,
+    async deleteIndex(sessionId: string, documentId: string, indexId: string, signal: AbortSignal,
+      beforeDelete?: (currentKey?: string) => Promise<void>) {
+      signal.throwIfAborted()
+      const release = await options.retain?.(sessionId, documentId, signal)
+      try {
+        await options.freshSource?.(sessionId, documentId, signal)
+        snapshot(sessionId, documentId)
+        const engine = await engineAvailability(sessionId, signal, documentId)
+        if (engine.status === 'available') await options.content?.prepare(sessionId, signal, documentId)
+        await service.deleteIndex(sessionId, documentId, indexId, signal, beforeDelete, engine.status === 'available')
+      } finally { release?.() }
+    },
     async prepare(sessionId: string, input: RetrievalPrepareInput, signal: AbortSignal, onProgress?: (progress: RetrievalProgress) => void) {
       await prepare(sessionId, input, signal, onProgress, false)
     },
@@ -203,11 +258,12 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
       try {
         signal.throwIfAborted()
         await options.freshSource?.(sessionId, input.documentId, signal)
+        snapshot(sessionId, input.documentId)
         await options.content?.prepare(sessionId, signal, input.documentId)
         if (input.mode !== 'lexical' && service.state() === 'ready') {
           // Learn remotely reported model identity before the core captures its
           // index key, including direct callers that did not request pdf_status.
-          const ready = await availability(sessionId, signal, input.documentId)
+          const ready = await engineAvailability(sessionId, signal, input.documentId)
           if (ready.status !== 'available' && input.mode !== 'auto' && input.mode !== undefined) {
             throw Object.assign(new Error(ready.reason), { code: 'pdf/retrieval-engine-unavailable' })
           }
@@ -279,6 +335,8 @@ export function createPdfRetrieval(workspaces: WorkingCopyReadPort, pages: Agent
         const { chunks: _chunks, document, ...progress } = result
         check()
         await options.freshSource?.(sessionId, input.documentId, signal)
+        check()
+        await service.verifyResultOwner(sessionId, result, signal)
         check()
         const current = workspaces.readSnapshot(sessionId, input.documentId)
         return { ...progress, coverage: summarizeCoverage(result.coverage, candidates), documentId: document.id, path: document.path,

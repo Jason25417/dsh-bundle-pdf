@@ -14,7 +14,7 @@ export interface ReaderCommentEditorProps {
   allowAdditionalComments?: boolean
   movable?: boolean
   comment: string
-  textarea: RefObject<HTMLTextAreaElement>
+  textarea: RefObject<HTMLTextAreaElement | null>
   onComment(value: string): void
   onAdd(): void
   onEdit(id: string): void

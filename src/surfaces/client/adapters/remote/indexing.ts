@@ -3,7 +3,7 @@ import { pauseRemotePoll } from './request.js'
 import { z } from 'zod'
 import {
   EMBEDDING_TEST_METHOD, PDF_INDEXING_DIAGNOSTICS_METHOD, PDF_INDEXING_METHOD, RETRIEVAL_REBUILD_METHOD,
-  embeddingTestResultSchema, indexingDiagnosticsResultSchema, indexingSnapshotSchema, retrievalRebuildResultSchema,
+  embeddingTestResultSchema, indexInventorySchema, indexingDiagnosticsResultSchema, indexingSnapshotSchema, retrievalRebuildResultSchema,
   type indexingRequestSchema, type PdfDocumentIndexPolicy, type PdfIndexingSnapshot,
 } from '../../../../contracts/indexing.js'
 import type { PdfConnection } from './pdf-api.js'
@@ -39,7 +39,8 @@ export function createRetrievalIndexApi(connection: PdfConnection, lifetime: Abo
 interface SessionStore {
   value: PdfIndexingClientSnapshot; listeners: Set<() => void>; watch?: AbortController; sequence: number
 }
-type ControlRequest = Exclude<z.infer<typeof indexingRequestSchema>, { action: 'status' }>
+type IndexRequest = z.infer<typeof indexingRequestSchema>
+type ControlRequest = Exclude<IndexRequest, { action: 'status' | 'inspect' | 'delete' }>
 
 /** One cancellable status subscription per resource Session, shared across PDF views. */
 export function createPdfIndexingApi(connection: PdfConnection, lifetime: AbortSignal) {
@@ -116,6 +117,11 @@ export function createPdfIndexingApi(connection: PdfConnection, lifetime: AbortS
     const value = await call(input, active)
     if (sequence === entry.sequence) { entry.sequence++; publish(entry, { status: 'ready', ...value }) }
   }
+  async function inventory(input: Extract<IndexRequest, { action: 'inspect' | 'delete' }>, signal: AbortSignal) {
+    // A document's disk inventory must never enter the shared Session task mirror.
+    const result = await call(input, AbortSignal.any([signal, lifetime, disposal.signal]))
+    return indexInventorySchema.parse(result.inventory)
+  }
   return {
     getSnapshot: (sessionId: string) => get(sessionId).value,
     subscribe(sessionId: string, listener: () => void) {
@@ -123,6 +129,10 @@ export function createPdfIndexingApi(connection: PdfConnection, lifetime: AbortS
       entry.listeners.add(listener); watch(sessionId, entry)
       return () => { entry.listeners.delete(listener); if (!entry.listeners.size) { entry.watch?.abort(); entry.watch = undefined } }
     },
+    inspect: (sessionId: string, documentId: string, signal: AbortSignal) =>
+      inventory({ action: 'inspect', sessionId, documentId }, signal),
+    deleteIndex: (sessionId: string, documentId: string, indexId: string, signal: AbortSignal) =>
+      inventory({ action: 'delete', sessionId, documentId, indexId }, signal),
     start: (sessionId: string, documentId: string, signal: AbortSignal) => control({ action: 'start', sessionId, documentId }, signal),
     resume: (sessionId: string, documentId: string, signal: AbortSignal) => control({ action: 'resume', sessionId, documentId }, signal),
     rebuild: (sessionId: string, documentId: string, signal: AbortSignal) => control({ action: 'rebuild', sessionId, documentId }, signal),

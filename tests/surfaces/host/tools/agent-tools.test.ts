@@ -165,7 +165,7 @@ async function searchToolFixture(texts: string[], embeddings?: EmbeddingRegistry
   const run = (name: string, input: unknown, owner = sessionId) => readTool(definitions, name, input, owner)
   const opened = await run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
   let disposed = false
-  return { state, sessionId, opened, reads, nativeClosed, retrievalInputs, definitions, run,
+  return { state, sessionId, opened, reads, nativeClosed, retrieval, retrievalInputs, definitions, run,
     beforeRead(callback: (page: number) => Promise<void>) { beforeRead = callback },
     detach() { assert.ok(onDisposed); onDisposed({ id: sessionId }) },
     async dispose() {
@@ -1585,7 +1585,7 @@ test('pdf_keyword_search continues beyond ten pages with its original query and 
   } finally { await f.dispose() }
 })
 
-test('pdf_semantic_search completes a scoped semantic index beyond twenty pages using only one searchId', async () => {
+test('pdf_semantic_search requires an explicit build and reads a completed 24-page scope in one request', async () => {
   const embeddings = new EmbeddingRegistry()
   const embeddingCalls: Array<{ purpose: string; texts: readonly string[] }> = []
   embeddings.register({
@@ -1607,33 +1607,24 @@ test('pdf_semantic_search completes a scoped semantic index beyond twenty pages 
   try {
     const input = { documentId: f.opened.documentId, query: 'all-or-nothing commit',
       topK: 3, fromPage: 2, maxPages: 24 }
-    let result = await f.run('pdf_semantic_search', input) as Result
+    await assert.rejects(f.run('pdf_semantic_search', input), { code: 'pdf/index-not-ready' })
+    assert.equal(embeddingCalls.length, 0)
+    assert.equal(f.reads.length, 0)
+    await f.retrieval.prepare(f.sessionId, { documentId: input.documentId, fromPage: input.fromPage, maxPages: input.maxPages }, signal)
+    const built = embeddingCalls.length
+    const result = await f.run('pdf_semantic_search', input) as Result
     assert.match(result.searchId, /^rel_[a-f0-9]{12}$/)
-    assert.equal(result.status, 'building')
-    assert.equal(result.hasMore, true)
-    assert.equal(result.coverage.indexedPages, 20)
-    assert.deepEqual(result.candidates, [], 'partial indexing must not claim a global ranking')
-    const building = plainToolValue(f.definitions.get('pdf_semantic_search')!, result)
-    assert.equal(building.status, 'building')
-    assert.deepEqual(building.candidates, [])
-    const searchId = result.searchId, generation = result.indexGeneration
-    for (let count = 0; count < 10; count++) {
-      assert.equal(result.searchId, searchId)
-      assert.equal(result.indexGeneration, generation)
-      assert.equal(result.requestedMode, 'semantic')
-      assert.equal(result.effectiveMode, 'semantic')
-      assert.deepEqual(result.scope, { fromPage: 2, toPage: 25 })
-      assert.equal(result.coverage.totalPages, 24)
-      assert.equal('nextCursor' in result, false)
-      if (!result.hasMore) break
-      assert.deepEqual(result.candidates, [])
-      result = await f.run('pdf_semantic_search', { searchId }) as Result
-    }
+    assert.equal(result.requestedMode, 'semantic')
+    assert.equal(result.effectiveMode, 'semantic')
+    assert.deepEqual(result.scope, { fromPage: 2, toPage: 25 })
+    assert.equal(result.coverage.totalPages, 24)
+    assert.equal('nextCursor' in result, false)
+    assert.deepEqual(embeddingCalls.slice(built), [{ purpose: 'query', texts: [input.query] }])
     assert.equal(result.status, 'complete')
     assert.equal(result.hasMore, false)
     assert.equal(result.coverage.indexedPages, 24)
     assert.equal(result.coverage.embeddedChunks, result.coverage.totalChunks)
-    assert.equal(result.candidates.length, 3, 'topK survives ID-only continuation')
+    assert.equal(result.candidates.length, 3, 'topK bounds the ranking over all indexed pages')
     const beforeRender = structuredClone(result)
     const projected = documentToolValue(f.definitions.get('pdf_semantic_search')!, result) as {
       candidates: Array<{ quote: string; evidence: Record<string, unknown> }>
@@ -1643,10 +1634,8 @@ test('pdf_semantic_search completes a scoped semantic index beyond twenty pages 
     assert.deepEqual(result, beforeRender, 'the content label must not change semantic Host provenance')
     assert.ok(result.candidates.every(candidate => candidate.page >= 2 && candidate.page <= 25 && candidate.evidence.refId))
     assert.deepEqual([...new Set(f.reads)].sort((a, b) => a - b), Array.from({ length: 24 }, (_, index) => index + 2))
-    assert.ok(f.retrievalInputs.length > 1)
-    for (const { cursor: _cursor, ...storedInput } of f.retrievalInputs) assert.deepEqual(storedInput, { ...input, mode: 'semantic' })
-    assert.ok(f.retrievalInputs.slice(1).every(call => typeof call.cursor === 'string'),
-      'the version-bound continuation remains internal')
+    assert.equal(f.retrievalInputs.length, 2)
+    await assert.rejects(f.run('pdf_semantic_search', { searchId: result.searchId }), { code: 'pdf/search-complete' })
     assert.deepEqual(embeddingCalls.filter(call => call.purpose === 'query').map(call => call.texts), [[input.query]])
   } finally { await f.dispose(); embeddings.dispose() }
 })
@@ -1659,6 +1648,7 @@ test('searchIds reject mixed inputs, wrong tools, unknown IDs and foreign or dis
   const f = await searchToolFixture(Array.from({ length: 25 }, (_, index) => `needle evidence on page ${index + 1}`), embeddings)
   try {
     const text = await f.run('pdf_keyword_search', { documentId: f.opened.documentId, query: 'needle' }) as { searchId: string }
+    await f.retrieval.prepare(f.sessionId, { documentId: f.opened.documentId }, signal)
     const related = await f.run('pdf_semantic_search', { documentId: f.opened.documentId, query: 'needle evidence' }) as { searchId: string }
     await f.run('pdf_open', { path: '/fixtures/native.pdf' }, 'foreign-session')
     const readsBeforeRejection = f.reads.length

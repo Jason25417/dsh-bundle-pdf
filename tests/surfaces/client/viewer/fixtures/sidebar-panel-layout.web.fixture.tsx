@@ -1,3 +1,4 @@
+import { DocumentIndexPanel } from '../../../../../src/surfaces/client/indexing/DocumentIndexPanel.js'
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { PdfAnnotation, PdfOutlineItem } from '../../../../../src/shared/pdf-types.js'
@@ -67,6 +68,13 @@ function Fixture() {
     actions: () => [...actions],
   } })
   const panels = readerSidebarPanels({
+    activeSection: active,
+    indexPanel: <DocumentIndexPanel active={active === 'index'} t={t} control={{ enabled: true, disabled: false, label: 'Index PDF', statusLabel: 'Index PDF', onStart() { actions.push('index') },
+      cache: { identity: 'layout-document', revision: '1', async inspect() {
+        return { indexes: Array.from({ length: 6 }, (_, i) => ({ id: String(i).padStart(64, '0'), model: `Embedding model ${i + 1}`,
+          fromPage: 1, toPage: 100, state: 'incompatible' as const, reason: 'model-changed' as const,
+          policy: { indexScanPages: true, indexImageDescriptions: false } })) }
+      }, async remove() { throw new Error('Layout fixture does not delete indexes') } } }} />,
     snapshot, pdf: pdf as ReaderSidebarPanelsOptions['pdf'], annotations, selectedAnnotation,
     clearAnnotation() { setSelectedAnnotation(undefined) },
     selectAnnotation(id) { setSelectedAnnotation(id); actions.push('annotation') },

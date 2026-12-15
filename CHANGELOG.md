@@ -4,6 +4,33 @@ All notable user-visible changes to this project are documented here. Versions f
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-15
+
+### Added
+
+- None.
+
+### Changed
+
+- Manage each PDF’s embedding indexes in the reader’s Index tab. Inspect reuse status, start or resume indexing, and delete individual caches. Semantic search reads completed indexes. Opening a PDF no longer starts a build.
+- Updated for DeepSeek Harness 0.3.x (tested on 0.3.0-rc.2): React 19 client runtime compatibility, Host migration to ctx.modelController and ctx.desktopFiles, and native tool registry compatibility.
+
+### Fixed
+
+- None.
+
+### Breaking
+
+- Requires DeepSeek Harness >=0.3.0-rc.1 <0.4.0-0. DeepSeek Harness 0.2.x is no longer supported by this release; remain on 0.1.12 for 0.2.x deployments.
+
+### Migration
+
+- Upgrade DeepSeek Harness to 0.3.0-rc.1 or newer before updating @dylanl1/dsh-plugin-pdf to 0.1.13.
+
+### Known issues
+
+- PDFs that are both encrypted and signed remain read-only. For scanned text or symbols without a usable Unicode mapping, use an image region or explicit OCR to gather evidence.
+
 ## [0.1.12] - 2026-12-10
 
 ### Added

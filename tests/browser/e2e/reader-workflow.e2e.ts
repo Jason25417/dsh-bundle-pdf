@@ -207,12 +207,13 @@ it('loads the installed PDF plugin and saves a browser-created note into the rea
     const selectionScroll = reader.locator('.dsh-pdf-scroll')
     await selectionScroll.evaluate(element => { element.scrollTo({ top: 0, left: 0, behavior: 'instant' }) })
     await expect.poll(() => selectionScroll.evaluate(element => element.scrollTop)).toBe(0)
-    expect(await textSpan.evaluate(element => getComputedStyle(element).getPropertyValue('-webkit-user-select'))).toBe('text')
+    await expect.poll(() => textSpan.evaluate(element => element.isConnected ? getComputedStyle(element).getPropertyValue('-webkit-user-select') : '')).toBe('text')
     expect(await reader.evaluate(element => getComputedStyle(element).getPropertyValue('-webkit-app-region'))).toBe('no-drag')
     // PDFium positions one span per glyph; the first span contains only "B".
     // Measure the full fixture line to exercise a real cross-glyph drag.
-    const textLineBox = () => textSpan.evaluate(element => {
-      const glyphs = [...element.parentElement!.querySelectorAll<HTMLElement>('span[data-pdf-run]')]
+    const textLayer = reader.locator('[data-pdf-page="1"] .dsh-pdf-text-layer')
+    const textLineBox = () => textLayer.evaluate(layer => {
+      const glyphs = [...layer.querySelectorAll<HTMLElement>('span[data-pdf-run]')]
       const label = 'Browser PDF page one'
       if (!glyphs.map(glyph => glyph.textContent).join('').startsWith(label)) {
         throw new Error('The PDF text layer does not contain the fixture line')

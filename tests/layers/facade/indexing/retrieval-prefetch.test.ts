@@ -25,6 +25,8 @@ test('background indexing is deferred, shared by duplicate owners and disabled u
     prefetch.refresh()
     assert.deepEqual(calls, [], 'opening a document cannot synchronously perform model work')
     await turn()
+    assert.deepEqual(calls, [])
+    prefetch.start('session', 'a'); prefetch.start('session', 'b'); await turn()
     assert.deepEqual(calls, ['a', 'b'])
     assert.deepEqual(prefetch.status().documents.map(row => row.state), ['ready', 'ready'])
     prefetch.refresh(); prefetch.refresh()
@@ -46,9 +48,10 @@ test('one bounded background lane waits for a cancelled old owner to drain befor
       await gates[calls.length - 1]!.promise
     } })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     assert.deepEqual(calls.map(call => call.id), ['a'])
-    assert.equal(prefetch.status().skippedDocuments, 1)
     assert.equal(prefetch.status().documents.length, 2)
     documents = [document('b')]
     prefetch.refresh(); await turn()
@@ -68,16 +71,21 @@ test('source and saved engine changes cancel outdated preparation and retain onl
   const prefetch = createRetrievalPrefetch({ documents: () => [current], selection: () => ({ identity }),
     async prepare(_session, _input, signal) { calls.push(signal); await gates[calls.length - 1]!.promise } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     current = { ...current, contentVersion: 'content-2', sourceDigest: 'sha256:source-2' }
     prefetch.refresh(); await turn()
     assert.equal(calls[0]!.aborted, true)
     gates[0]!.resolve(); await turn()
+    assert.equal(calls.length, 1)
+    prefetch.start('session', 'a'); await turn()
     assert.equal(calls.length, 2)
     identity = 'binding-2'
     prefetch.refresh(); await turn()
     assert.equal(calls[1]!.aborted, true)
     gates[1]!.resolve(); await turn()
+    assert.equal(calls.length, 2)
+    prefetch.start('session', 'a'); await turn()
     assert.equal(calls.length, 3)
     gates[2]!.resolve(); await turn()
     assert.equal(prefetch.status().documents[0]!.contentVersion, 'content-2')
@@ -85,12 +93,13 @@ test('source and saved engine changes cancel outdated preparation and retain onl
   } finally { for (const gate of gates) gate.resolve(); await prefetch.dispose() }
 })
 
-test('a verified annotation-only save retains a ready index while a new body or path queues work', async () => {
+test('a verified annotation-only save retains a ready index without automatically rebuilding for a new body or path', async () => {
   const body = `sha256:${'a'.repeat(64)}`
   let current = { ...document('a'), path: '/book.pdf', indexContentDigest: body }, calls = 0
   const prefetch = createRetrievalPrefetch({ documents: () => [current], selection: () => ({ identity: 'engine' }),
     async prepare() { calls++ } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     const ready = prefetch.status()
     assert.equal(ready.documents[0]?.state, 'ready')
@@ -100,10 +109,10 @@ test('a verified annotation-only save retains a ready index while a new body or 
     assert.equal(calls, 1)
     current = { ...current, sourceDigest: 'saved-text', indexContentDigest: `sha256:${'b'.repeat(64)}` }
     prefetch.refresh(); await turn()
-    assert.equal(calls, 2, 'body changes require a new index')
+    assert.equal(calls, 1, 'a body change requires an explicit build')
     current = { ...current, path: '/another.pdf' }
     prefetch.refresh(); await turn()
-    assert.equal(calls, 3, 'save as requires the destination index namespace')
+    assert.equal(calls, 1, 'save as does not build an index')
   } finally { await prefetch.dispose() }
 })
 
@@ -113,6 +122,7 @@ test('a verified annotation-only save still fences an in-flight index read to it
   const prefetch = createRetrievalPrefetch({ documents: () => [current], selection: () => ({ identity: 'engine' }),
     async prepare(_session, _input, signal) { signals.push(signal); if (signals.length === 1) await gate.promise } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     assert.equal(prefetch.status().documents[0]?.state, 'running')
     current = { ...current, sourceDigest: 'saved-note' }
@@ -120,6 +130,8 @@ test('a verified annotation-only save still fences an in-flight index read to it
     assert.equal(signals[0]?.aborted, true)
     assert.equal(signals.length, 1)
     gate.resolve(); await turn()
+    assert.equal(signals.length, 1)
+    prefetch.start('session', 'a'); await turn()
     assert.equal(signals.length, 2)
     assert.equal(prefetch.status().documents[0]?.state, 'ready')
   } finally { gate.resolve(); await prefetch.dispose() }
@@ -132,9 +144,12 @@ test('the default background document budget bounds preparation at 64 owned docu
     async prepare() { calls++ } })
   try {
     await turn()
+    assert.equal(calls, 0)
+    for (const doc of documents.slice(0, 64)) prefetch.start('session', doc.id)
+    assert.throws(() => prefetch.start('session', documents[64]!.id), { code: 'pdf/retrieval-busy' })
+    await turn()
     assert.equal(calls, 64)
     assert.equal(prefetch.status().documents.length, 64)
-    assert.equal(prefetch.status().skippedDocuments, 3)
     assert.equal(prefetch.status().state, 'idle')
   } finally { await prefetch.dispose() }
 })
@@ -147,6 +162,7 @@ test('failed generations remain diagnosable without an automatic retry loop or l
       if (identity === 'broken-binding') throw Object.assign(new Error('private PDF text and API key'), { code: 'embedding/unavailable' })
     }, onChange() { throw new Error('observer failure') } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     assert.equal(prefetch.status().documents[0]!.state, 'failed')
     assert.equal(prefetch.status().documents[0]!.failureCode, 'embedding/unavailable')
@@ -155,12 +171,14 @@ test('failed generations remain diagnosable without an automatic retry loop or l
     assert.equal(calls, 1)
     identity = 'fixed-binding'
     prefetch.refresh(); await turn()
+    assert.equal(calls, 1)
+    prefetch.start('session', 'a'); await turn()
     assert.equal(calls, 2)
     assert.equal(prefetch.status().documents[0]!.state, 'ready')
   } finally { await prefetch.dispose() }
 })
 
-test('reset suspension stops admission immediately, drains active work and prepares open files afresh after resume', async () => {
+test('reset suspension stops admission immediately, drains active work and leaves open files idle after resume', async () => {
   const gate = deferred(), calls: AbortSignal[] = []
   const prefetch = createRetrievalPrefetch({ documents: () => [document('a'), document('b')],
     selection: () => ({ identity: 'engine' }), async prepare(_session, _input, signal) {
@@ -168,6 +186,8 @@ test('reset suspension stops admission immediately, drains active work and prepa
       if (calls.length === 1) await gate.promise
     } })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     let drained = false
     const suspend = prefetch.suspend().then(() => { drained = true })
@@ -179,8 +199,8 @@ test('reset suspension stops admission immediately, drains active work and prepa
     gate.resolve(); await suspend
     assert.equal(prefetch.status().documents.length, 0)
     prefetch.resume(); await turn()
-    assert.equal(calls.length, 3, 'both still-open files receive fresh preparation after the cache reset')
-    assert.deepEqual(prefetch.status().documents.map(row => row.state), ['ready', 'ready'])
+    assert.equal(calls.length, 1)
+    assert.deepEqual(prefetch.status().documents, [])
   } finally { gate.resolve(); await prefetch.dispose() }
 })
 
@@ -193,6 +213,7 @@ test('conflicted and disabled documents are cancelled, and disposal unsubscribes
     subscribe(listener) { notify = listener; return () => { removed++ } },
     async prepare(_session, _input, signal) { calls.push(signal); await gates[calls.length - 1]!.promise } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     current = { ...current, conflict: true }
     notify(); await turn()
@@ -201,6 +222,8 @@ test('conflicted and disabled documents are cancelled, and disposal unsubscribes
     assert.equal(prefetch.status().documents.length, 0)
     current = { ...current, conflict: false }
     notify(); await turn()
+    assert.equal(calls.length, 1)
+    prefetch.start('session', 'a'); await turn()
     assert.equal(calls.length, 2)
     selected = undefined
     notify(); await turn()
@@ -224,9 +247,10 @@ test('invalid settings probes become bounded diagnostic failures and recover onl
   }, async prepare() { calls++ } })
   try {
     await turn()
-    assert.equal(prefetch.status().failureCode, 'pdf/retrieval-prefetch-failed')
+    assert.throws(() => prefetch.start('session', 'a'), { code: 'pdf/retrieval-engine-unavailable' })
     assert.equal(calls, 0)
     broken = false; prefetch.refresh(); await turn()
+    prefetch.start('session', 'a'); await turn()
     assert.equal(calls, 1)
     assert.equal(prefetch.status().failureCode, undefined)
   } finally { await prefetch.dispose() }
@@ -242,6 +266,7 @@ test('a failing subscription disposer still drains active work and cannot detach
   const prefetch = createRetrievalPrefetch({ documents: () => [document('a')], selection: () => ({ identity: 'engine' }),
     subscribe() { return () => { unsubscribes++; throw new Error('subscription cleanup failed') } },
     async prepare(_session, _input, active) { signal = active; await gate.promise } })
+  prefetch.start('session', 'a')
   await turn()
   const disposing = prefetch.dispose()
   const rejected = assert.rejects(disposing, /subscription cleanup failed/).then(() => { settled = true })
@@ -263,6 +288,7 @@ test('progress snapshots update revisions only when changed and cannot mutate in
   const stopThrowing = prefetch.subscribe(() => { throw new Error('observer failure') })
   const stopRejecting = prefetch.subscribe(async () => { throw new Error('asynchronous observer failure') })
   try {
+    prefetch.start('session', 'a')
     await turn()
     const started = prefetch.status(), occurrence = started.documents[0]!.occurrence
     const snapshot: RetrievalProgress = { indexedPages: 2, totalPages: 5, embeddedChunks: 1, totalChunks: 4,
@@ -302,6 +328,7 @@ test('manual cancellation holds the generation stopped, fences late progress and
   const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'engine' }),
     async prepare(_session, _input, signal, progress) { calls.push({ signal, progress: progress! }); await gates[calls.length - 1]!.promise } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     calls[0]!.progress({ indexedPages: 1, totalPages: 3, embeddedChunks: 0, totalChunks: 2 })
     const firstOccurrence = prefetch.status().documents[0]!.occurrence
@@ -327,7 +354,7 @@ test('manual cancellation holds the generation stopped, fences late progress and
     assert.equal(prefetch.status().revision, ready.revision)
     documents = []; prefetch.refresh(); await turn()
     documents = [document('a')]; prefetch.refresh(); await turn()
-    assert.equal(calls.length, 3, 'a genuine close and reopen starts a new open lifecycle')
+    assert.equal(calls.length, 2, 'reopening the PDF does not start a build')
     gates[2]!.resolve()
   } finally { for (const gate of gates) gate.resolve(); await prefetch.dispose() }
 })
@@ -338,6 +365,8 @@ test('a queued cancellation is retained until its source changes', async () => {
   const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'engine' }),
     async prepare(_session, input) { calls.push(input.documentId); if (input.documentId === 'a') await gate.promise } })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     prefetch.cancel('session', 'b')
     assert.equal(prefetch.status().documents.find(row => row.id === 'b')!.state, 'cancelled')
@@ -346,8 +375,8 @@ test('a queued cancellation is retained until its source changes', async () => {
     assert.deepEqual(calls, ['a'])
     documents = [document('a'), { ...document('b'), sourceDigest: 'source-2' }]
     prefetch.refresh(); await turn()
-    assert.deepEqual(calls, ['a', 'b'])
-    assert.equal(prefetch.status().documents.find(row => row.id === 'b')!.state, 'ready')
+    assert.deepEqual(calls, ['a'])
+    assert.equal(prefetch.status().documents.find(row => row.id === 'b'), undefined)
   } finally { gate.resolve(); await prefetch.dispose() }
 })
 
@@ -358,6 +387,7 @@ test('resume keeps the interrupted plan and progress while the old uncooperative
     selection: () => ({ identity: 'accepted-ocr', bindingId: 'accepted-ocr-plan' }),
     async prepare(_session, input, signal, report) { calls.push({ input, signal, report: report! }); await gates[calls.length - 1]!.promise } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     calls[0]!.report({ indexedPages: 40, totalPages: 100, embeddedChunks: 20, totalChunks: 50,
       phase: 'embedding', computedChunks: 15, reusedChunks: 5 })
@@ -377,7 +407,7 @@ test('resume keeps the interrupted plan and progress while the old uncooperative
     assert.deepEqual(prefetch.status().documents[0]!.progress, resumed.progress, 'late old progress cannot rewrite the retained checkpoint')
     gates[0]!.resolve(); await turn()
     assert.equal(calls.length, 2)
-    assert.deepEqual(calls[1]!.input, { documentId: 'a', bindingId: 'accepted-ocr-plan' })
+    assert.deepEqual({ documentId: calls[1]!.input.documentId, bindingId: calls[1]!.input.bindingId }, { documentId: 'a', bindingId: 'accepted-ocr-plan' })
     assert.equal(prefetch.status().documents[0]!.state, 'running')
     assert.deepEqual(prefetch.status().documents[0]!.progress, resumed.progress, 'retained counters remain until Host reports actual restored work')
     prefetch.resumeTask('session', 'a')
@@ -411,6 +441,7 @@ test('resume resets computed work for its new occurrence and accumulates only ne
       await final.promise; return true
     } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     prefetch.cancel('session', 'a'); prefetch.resumeTask('session', 'a')
     assert.equal(prefetch.status().documents[0]!.progress!.computedChunks, 0)
@@ -436,6 +467,7 @@ test('failed-task resume clears failure metadata and preserves source counters w
       await gate.promise
     } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     assert.equal(prefetch.status().documents[0]!.state, 'failed')
     assert.equal(prefetch.status().documents[0]!.failureCode, 'embedding/unavailable')
@@ -459,6 +491,7 @@ for (const change of ['identity', 'plan', 'source', 'disabled', 'unavailable'] a
       return selection
     }, async prepare() { calls++; await gate.promise } })
     try {
+      prefetch.start('session', 'a')
       await turn(); prefetch.cancel('session', 'a')
       const before = prefetch.status()
       if (change === 'identity') selection = { identity: 'image', bindingId: 'ocr-plan' }
@@ -480,10 +513,11 @@ test('resume of a forced rebuild preserves the prior plan identity and rebuild f
   const prefetch = createRetrievalPrefetch({ documents: () => [document('a')],
     selection: () => ({ identity: 'forced-attempt', bindingId: 'forced-attempt-token' }),
     async prepare(_session, input) {
-      inputs.push(input)
+      inputs.push({ documentId: input.documentId, bindingId: input.bindingId, rebuild: input.rebuild })
       if (input.rebuild) await gates[rebuildCalls++]!.promise
     } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     prefetch.rebuild('session', 'a'); await turn()
     prefetch.cancel('session', 'a'); prefetch.resumeTask('session', 'a')
@@ -513,7 +547,7 @@ test('resume rejects unknown tasks, foreign owners, conflicts, suspension and di
   assert.throws(() => prefetch.resumeTask('session', 'a'), { code: 'pdf/cancelled' })
 })
 
-test('manual start retries a failed occurrence and prioritizes skipped owned documents within the same budget', async () => {
+test('manual start retries a failed occurrence and admits a new document within the same budget', async () => {
   const calls: string[] = []
   let failA = true
   const prefetch = createRetrievalPrefetch({ documents: () => [document('a'), document('b'), document('c')],
@@ -522,6 +556,8 @@ test('manual start retries a failed occurrence and prioritizes skipped owned doc
       if (input.documentId === 'a' && failA) throw new Error('private failure')
     } })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     assert.deepEqual(calls, ['a', 'b'])
     const failed = prefetch.status().documents.find(row => row.id === 'a')!
@@ -532,10 +568,9 @@ test('manual start retries a failed occurrence and prioritizes skipped owned doc
     prefetch.start('session', 'c'); await turn()
     assert.deepEqual(calls, ['a', 'b', 'a', 'c'])
     assert.equal(prefetch.status().documents.length, 2)
-    assert.equal(prefetch.status().skippedDocuments, 1)
     assert.equal(prefetch.status().documents.find(row => row.id === 'c')!.state, 'ready')
     prefetch.refresh(); await turn()
-    assert.deepEqual(calls, ['a', 'b', 'a', 'c'], 'manual priority survives automatic reconciliation')
+    assert.deepEqual(calls, ['a', 'b', 'a', 'c'], 'refresh preserves the explicit request')
   } finally { await prefetch.dispose() }
 })
 
@@ -565,10 +600,12 @@ test('manual rebuild replaces a ready occurrence and coalesces repeated requests
   const calls: Array<{ documentId: string; rebuild?: boolean }> = []
   const prefetch = createRetrievalPrefetch({ documents: () => [document('a'), document('b')],
     selection: () => ({ identity: 'engine' }), async prepare(_session, input) {
-      calls.push(input)
+      calls.push({ documentId: input.documentId, ...(input.rebuild && { rebuild: true }) })
       if (input.rebuild) await gate.promise
     } })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     const initial = prefetch.status().documents.find(row => row.id === 'a')!
     const other = prefetch.status().documents.find(row => row.id === 'b')!
@@ -595,6 +632,7 @@ test('manual rebuild fences an active old occurrence and waits for its real drai
       if (!input.rebuild) await gate.promise
     } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     prefetch.rebuild('session', 'a'); await turn()
     assert.equal(calls[0]!.signal.aborted, true)
@@ -623,6 +661,7 @@ test('run diagnostics retain each occurrence and terminal error without allowing
       if (event.event === 'started') throw new Error('failed diagnostic observer')
     } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     assert.deepEqual(events.map(event => event.event), ['queued', 'started', 'progress', 'failed'])
     assert.equal(events.at(-1)?.error, failure)
@@ -643,6 +682,8 @@ test('diagnostics explain queued cancellation, replacement and close exactly onc
   const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'engine' }),
     async prepare() { await gate.promise }, onDiagnostic: event => events.push(event) })
   try {
+    prefetch.start('session', 'a')
+    prefetch.start('session', 'b')
     await turn()
     prefetch.cancel('session', 'b'); prefetch.cancel('session', 'b')
     prefetch.rebuild('session', 'a')
@@ -666,6 +707,8 @@ test('diagnostics distinguish source replacement, configuration retirement, susp
       return selected ? { identity: 'engine' } : undefined
     }, async prepare() { await gate.promise }, onDiagnostic: event => events.push(event) })
     try {
+      prefetch.start('session', 'a')
+      prefetch.start('session', 'b')
       await turn()
       if (reason === 'replaced') { source = { ...source, contentVersion: 'new' }; prefetch.refresh() }
       else if (reason === 'configuration') { selected = false; prefetch.refresh() }
@@ -691,8 +734,32 @@ test('plan-scoped diagnostics remain passive even when the observer rejects asyn
       report!({ indexedPages: 1, totalPages: 1, embeddedChunks: 0, totalChunks: 0, phase: 'ready' })
     }, async onDiagnostic(event) { events.push(event.event); throw new Error('isolated asynchronous observer') } })
   try {
+    prefetch.start('session', 'a')
     await turn()
     assert.equal(prefetch.status().documents[0]?.state, 'ready')
     assert.deepEqual(events, ['queued', 'started', 'progress', 'ready'])
   } finally { await prefetch.dispose() }
+})
+
+test('deleting a byte-identical copy at another path preserves the registered active task', async () => {
+  const documents = ['a', 'b'].map(id => ({ id, path: `/${id}.pdf`, sessionId: 'owner',
+    contentVersion: 'v1', sourceDigest: 'shared-bytes', conflict: false }))
+  const ready = deferred(), finish = deferred()
+  let running!: AbortSignal
+  const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'model' }),
+    async prepare(_session, input, signal) {
+      running = signal
+      input.onIndexKey!('shared-key')
+      ready.resolve()
+      await finish.promise
+    } })
+  try {
+    prefetch.start('owner', 'a')
+    await ready.promise
+    const release = await prefetch.beginDelete(documents[1]!, 'shared-key', true)
+    assert.equal(running.aborted, false)
+    assert.equal(prefetch.status().documents[0]?.state, 'running')
+    assert.throws(() => prefetch.start('owner', 'b'), { code: 'pdf/retrieval-busy' })
+    release()
+  } finally { finish.resolve(); await prefetch.dispose() }
 })

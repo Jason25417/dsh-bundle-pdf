@@ -38,6 +38,7 @@ function fixture(maxRuntimes?: number) {
     onPrepareSlice: undefined as ((runtime: Runtime, call: Call, active: AbortSignal) => Promise<boolean>) | undefined,
     onSearch: undefined as ((runtime: Runtime, call: Call, active: AbortSignal) => Promise<void>) | undefined,
     onAvailability: undefined as ((runtime: Runtime, call: Call, active: AbortSignal) => Promise<void>) | undefined,
+    onInspectIndexes: undefined as ((runtime: Runtime, call: Call, active: AbortSignal) => Promise<void>) | undefined,
     onDispose: undefined as ((runtime: Runtime) => Promise<void>) | undefined,
     onClear: undefined as (() => Promise<void>) | undefined,
     onPut: undefined as (() => Promise<void>) | undefined }
@@ -80,6 +81,11 @@ function fixture(maxRuntimes?: number) {
             qualityWarnings: [], embeddedChunks: 1, totalChunks: 1, visual: 'not-indexed' }, candidates: [], limitations: [] }
       },
       cancelSession(sessionId) { runtime.cancelled.push(sessionId) },
+      async inspectIndexes(sessionId, _documentId, active) {
+        await run({ kind: 'inspectIndexes', runtime: runtime.id, sessionId }, active, state.onInspectIndexes)
+        return { indexes: [] }
+      },
+      async deleteIndex() { throw new Error('Unexpected index deletion') },
       async rebuild() { throw new Error('A document operation must not call the global runtime reset') },
       async dispose() {
         runtime.closed = true; runtime.lifetime.abort(new Error('Runtime closed'))
@@ -369,5 +375,12 @@ test('disabled staging clears pending rebuilds, defaults reset policy, and mid-f
     assert.equal(changedAvailability.status, 'unavailable')
     assert.match(changedAvailability.reason ?? '', /changed during the capability check/)
     f.state.onAvailability = undefined
+
+    f.state.onInspectIndexes = async () => {
+      const rev = f.api.settings('a', 'doc-a').revision
+      await f.api.configure('a', 'doc-a', rev, { indexScanPages: true, indexImageDescriptions: false })
+    }
+    await assert.rejects(f.api.inspectIndexes('a', 'doc-a', signal), { code: 'pdf/stale-reader' })
+    f.state.onInspectIndexes = undefined
   } finally { await f.api.dispose() }
 })

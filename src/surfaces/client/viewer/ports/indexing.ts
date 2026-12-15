@@ -1,8 +1,8 @@
-import type { PdfDocumentIndexPolicy, PdfIndexingSnapshot } from '../../../../contracts/indexing.js'
+import type { PdfDocumentIndexPolicy, PdfIndexingSnapshot, PdfIndexInventory } from '../../../../contracts/indexing.js'
 import type { PdfIndexingDiagnostics } from '../../../../contracts/indexing.js'
 
 /** Session-scoped Host progress, mirrored without giving the Viewer a second task owner. */
-export type PdfIndexingClientSnapshot = Omit<PdfIndexingSnapshot, 'revision'> & {
+export type PdfIndexingClientSnapshot = Omit<PdfIndexingSnapshot, 'revision' | 'inventory'> & {
   status: 'loading' | 'ready' | 'unavailable'
   revision?: string
   /** Dismissed completion occurrences; index readiness remains in tasks. */
@@ -12,6 +12,8 @@ export type PdfIndexingClientSnapshot = Omit<PdfIndexingSnapshot, 'revision'> & 
 export interface PdfIndexingApi {
   getSnapshot(sessionId: string): PdfIndexingClientSnapshot
   subscribe(sessionId: string, listener: () => void): () => void
+  inspect(sessionId: string, documentId: string, signal: AbortSignal): Promise<PdfIndexInventory>
+  deleteIndex(sessionId: string, documentId: string, indexId: string, signal: AbortSignal): Promise<PdfIndexInventory>
   /** Apply desired settings and start work, preserving compatible caches. */
   start(sessionId: string, documentId: string, signal: AbortSignal): Promise<void>
   /** Continue the interrupted task's accepted plan and checkpoint. */

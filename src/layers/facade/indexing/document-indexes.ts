@@ -45,7 +45,7 @@ export function createDocumentIndexes(options: {
     return { value, id: identity(value) }
   }
   const inactiveReason = () => options.policies.enabled()
-    ? 'Build or update this PDF\'s semantic index in the search panel before searching.'
+    ? 'Build or update this PDF\'s semantic index in the reader’s Index tab before searching.'
     : 'Semantic search is disabled in PDF settings.'
   function refresh() {
     if (!options.policies.enabled()) {
@@ -61,14 +61,15 @@ export function createDocumentIndexes(options: {
     const owner = document(sessionId, documentId)
     try { return await operation(owner) } finally { refresh() }
   }
-  async function use<Result>(binding: Selection, signal: AbortSignal, operation: (api: PdfRetrieval, signal: AbortSignal) => Promise<Result>): Promise<Result> {
+  async function use<Result>(binding: Selection, signal: AbortSignal, operation: (api: PdfRetrieval, signal: AbortSignal) => Promise<Result>,
+    management = false): Promise<Result> {
     check()
     const controller = new AbortController(), active = AbortSignal.any([signal, controller.signal])
-    requests.add(controller)
+    if (!management) requests.add(controller)
     const acquired = allocations.then(async () => {
       check()
       active.throwIfAborted()
-      if (!options.policies.enabled()) fail('pdf/retrieval-engine-unavailable', 'Semantic search is disabled in PDF settings.')
+      if (!management && !options.policies.enabled()) fail('pdf/retrieval-engine-unavailable', 'Semantic search is disabled in PDF settings.')
       let runtime = runtimes.get(binding.id)
       if (runtime?.retired) {
         if (runtime.users) fail('pdf/retrieval-busy', 'The previous index engine is finishing a request. Retry shortly.')
@@ -131,7 +132,7 @@ export function createDocumentIndexes(options: {
       binding.inFlight = (binding.inFlight ?? 0) + 1
       try {
         const complete = await use(binding, signal, async (api, active) => {
-          const request = { documentId: input.documentId,
+          const request = { documentId: input.documentId, ...(input.onIndexKey ? { onIndexKey: input.onIndexKey } : {}),
             ...(input.fromPage ? { fromPage: input.fromPage } : {}), ...(input.maxPages ? { maxPages: input.maxPages } : {}),
             ...(binding.force ? { rebuild: true, rebuildToken: binding.id } : {}) }
           if (slice && api.prepareSlice) return api.prepareSlice(sessionId, request, active, onProgress, occurrence)
@@ -157,15 +158,39 @@ export function createDocumentIndexes(options: {
       } finally { binding.inFlight-- }
     })
   }
+  async function inspectIndexes(sessionId: string, documentId: string, signal: AbortSignal) {
+    return owned(sessionId, documentId, async owner => {
+      await options.policies.settled(owner.path)
+      const binding = current(owner.path)
+      const inventory = await use(binding, signal, (api, active) => api.inspectIndexes(sessionId, documentId, active), true)
+      if (document(sessionId, documentId).path !== owner.path || current(owner.path).id !== binding.id) {
+        fail('pdf/stale-reader', 'PDF index settings changed while checking the cache. Refresh the Index tab.')
+      }
+      return inventory
+    })
+  }
   return {
+    inspectIndexes,
+    async deleteIndex(sessionId: string, documentId: string, indexId: string, signal: AbortSignal,
+      beforeDelete?: (currentKey?: string) => Promise<void>) {
+      await owned(sessionId, documentId, async owner => {
+        await options.policies.settled(owner.path)
+        await use(current(owner.path), signal,
+          (api, active) => api.deleteIndex(sessionId, documentId, indexId, active, beforeDelete), true)
+        changed()
+      })
+    },
     refresh,
     selection(owner: OpenWorkingCopyDocument) {
       check()
       if (!owner.path) return undefined
-      if (options.policies.current(owner.path).policy.embeddingEngine === 'none') return undefined
+      const selected = current(owner.path)
+      if (selected.value.policy.embeddingEngine === 'none') return undefined
       const staged = rebuilds.get(owner.path)
-      const binding = staged && identity(staged.value) === identity(options.policies.current(owner.path)) ? staged : current(owner.path)
-      return binding.value.policy.embeddingEngine === 'none' ? undefined : { identity: binding.id, bindingId: binding.id }
+      // The token selects a build generation. Finishing that generation leaves
+      // the document's encoder and extraction settings intact.
+      const bindingId = staged && identity(staged.value) === selected.id ? staged.id : selected.id
+      return { identity: selected.id, bindingId }
     },
     settings(sessionId: string, documentId: string) {
       const owner = document(sessionId, documentId)
@@ -178,14 +203,15 @@ export function createDocumentIndexes(options: {
       })
     },
     stage,
-    async availability(sessionId: string, signal: AbortSignal, documentId?: string) {
+    async availability(sessionId: string, signal: AbortSignal, documentId?: string,
+      scope?: Pick<RetrievalPrepareInput, 'fromPage' | 'maxPages'>) {
       signal.throwIfAborted()
       if (!documentId) return { status: 'unavailable' as const, reason: 'Choose an opened PDF to inspect its index configuration.' }
       return owned(sessionId, documentId, async owner => {
         await options.policies.settled(owner.path)
         const binding = current(owner.path)
         if (binding.value.policy.embeddingEngine === 'none') return { status: 'unavailable' as const, reason: inactiveReason() }
-        const result = await use(binding, signal, (api, active) => api.availability(sessionId, active, documentId))
+        const result = await use(binding, signal, (api, active) => api.availability(sessionId, active, documentId, scope))
         if (current(owner.path).id !== binding.id) return { status: 'unavailable' as const,
           reason: 'PDF index settings changed during the capability check. Retry with the current document.' }
         return result

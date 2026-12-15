@@ -72,7 +72,8 @@ test('document structure rebuild preserves verified text and vectors without inv
     const other = await f.service.search('b', input('b'))
     const previousWindow = await f.service.search('a', input('a', { maxPages: 2 }))
     const otherWindow = await f.service.search('b', input('b', { maxPages: 2 }))
-    assert.ok(previousWindow.nextCursor); assert.ok(otherWindow.nextCursor)
+    assert.equal(previousWindow.nextCursor, undefined); assert.equal(otherWindow.nextCursor, undefined)
+    assert.equal(previousWindow.coverage.totalPages, 2); assert.equal(otherWindow.coverage.totalPages, 2)
     const reads = f.reads.length, embeddings = documentCalls(f).length
     f.state.onRead = async () => { throw new Error('verified pages must not be re-extracted during structure rebuild') }
     await f.service.prepare('a', { documentId: 'document-a', rebuild: true, rebuildToken: 'structure-v2' })
@@ -81,15 +82,15 @@ test('document structure rebuild preserves verified text and vectors without inv
     const refreshed = await f.service.search('a', input('a'))
     assert.notEqual(refreshed.indexGeneration, before.indexGeneration)
     assert.deepEqual(refreshed.chunks.map(chunk => chunk.text), before.chunks.map(chunk => chunk.text))
-    const existingWindow = await f.service.search('a', input('a', { maxPages: 2, cursor: previousWindow.nextCursor }))
-    assert.equal(existingWindow.indexGeneration, previousWindow.indexGeneration, 'a separate immutable range remains independently reusable')
+    const existingWindow = await f.service.search('a', input('a', { maxPages: 2 }))
+    assert.equal(existingWindow.indexGeneration, refreshed.indexGeneration, 'a scoped read uses the complete, accepted whole-document generation')
     const freshEmbeddings = documentCalls(f).length
     await f.service.prepare('a', { documentId: 'document-a', rebuild: true, rebuildToken: 'structure-v3' })
     assert.equal(documentCalls(f).length, freshEmbeddings, 'another explicit structure generation still reuses identity-valid vectors')
     assert.notEqual((await f.service.search('a', input('a'))).indexGeneration, refreshed.indexGeneration)
     const unchanged = await f.service.search('b', input('b'))
     assert.equal(unchanged.indexGeneration, other.indexGeneration)
-    const otherContinuation = await f.service.search('b', input('b', { maxPages: 2, cursor: otherWindow.nextCursor }))
+    const otherContinuation = await f.service.search('b', input('b', { maxPages: 2 }))
     assert.equal(otherContinuation.indexGeneration, otherWindow.indexGeneration)
     f.service.validate('b', other)
     const warmReads = f.reads.length, warmEmbeddings = documentCalls(f).length
@@ -181,8 +182,9 @@ test('a ready index is shared without any persistent cache while results and que
     const readCount = f.reads.length, embedded = documentCalls(f).length
     const progress: RetrievalProgress[] = []
     await f.service.prepare('b', { documentId: 'document-b' }, undefined, value => { progress.push(value) })
-    assert.deepEqual(progress, [{ indexedPages: 3, totalPages: 3, embeddedChunks: 3, totalChunks: 3,
-      phase: 'ready', reusedChunks: 3, computedChunks: 0 }])
+    assert.ok(progress.every(value => value.computedChunks === 0))
+    assert.deepEqual(progress.at(-1), { indexedPages: 3, totalPages: 3, embeddedChunks: 3, totalChunks: 3,
+      phase: 'ready', reusedChunks: 3, computedChunks: 0 })
     const second = await f.service.search('b', input('b'))
     assert.equal(second.status, 'complete')
     assert.equal(second.indexGeneration, first.indexGeneration)
@@ -222,6 +224,7 @@ test('ready data survives the original Session retirement without granting anoth
 for (const cancellation of ['abort', 'retire'] as const) {
   test(`concurrent preparations share work and ${cancellation} of one Session keeps the real read lease until completion`, { timeout: 30_000 }, async () => {
     const f = fixture(), entered = deferred(), gate = deferred(), controller = new AbortController()
+    f.documents.get('b')!.path = f.documents.get('a')!.path
     f.state.onRead = async (session, page) => {
       if (session === 'a' && page === 1) { entered.resolve(); await gate.promise }
       return undefined
@@ -278,21 +281,22 @@ for (const invalidation of ['changed-source', 'revoked'] as const) {
   })
 }
 
-test('continuation cursors and result fences stay Session-local while cancellation preserves another Session progress', { timeout: 30_000 }, async () => {
+test('partial preparation stays private and result fences remain Session-local after cancellation', { timeout: 30_000 }, async () => {
   const f = fixture()
   try {
+    assert.equal(await f.service.prepareSlice('a', { documentId: 'document-a' }), false)
+    await assert.rejects(f.service.search('b', input('b')), { code: 'pdf/index-not-ready' })
+    await f.service.prepare('b', { documentId: 'document-b' })
     const a = await f.service.search('a', input('a'))
     const b = await f.service.search('b', input('b'))
-    assert.equal(a.status, 'building'); assert.equal(b.status, 'building')
     assert.equal(a.indexGeneration, b.indexGeneration)
-    await assert.rejects(f.service.search('b', input('b', { cursor: a.nextCursor })), { code: 'pdf/stale-reader' })
+    assert.equal(a.nextCursor, undefined)
     assert.throws(() => f.service.validate('b', a), { code: 'pdf/stale-reader' })
     f.service.validate('a', a); f.service.validate('b', b)
     f.service.cancelSession('a')
     assert.throws(() => f.service.validate('a', a), { code: 'pdf/stale-reader' })
-    await assert.rejects(f.service.search('a', input('a', { cursor: a.nextCursor })), { code: 'pdf/stale-reader' })
     f.service.validate('b', b)
-    const completed = await f.service.search('b', input('b', { cursor: b.nextCursor }))
+    const completed = await f.service.search('b', input('b'))
     assert.equal(completed.status, 'complete')
     assert.equal(completed.indexGeneration, b.indexGeneration)
     assert.deepEqual(f.reads.map(read => read.page), [1, 2, 3])

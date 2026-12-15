@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { DocumentIndexSettings } from '../../../../../src/surfaces/client/viewer/components/DocumentIndexSettings.tsx'
+import { DocumentIndexSettings } from '../../../../../src/surfaces/client/indexing/DocumentIndexSettings.tsx'
 import { readerLocales } from '../../../../../src/surfaces/client/viewer/locales.ts'
 import type { PdfDocumentIndexPolicy } from '../../../../../src/contracts/indexing.ts'
 import type { ReaderIndexingControl } from '../../../../../src/surfaces/client/viewer/controllers/use-reader-indexing.tsx'
@@ -24,7 +24,7 @@ async function withSettings(run: (fixture: {
   calls: Array<{ kind: Pending['kind']; policy?: PdfDocumentIndexPolicy }>
   control: () => ReaderIndexingControl
   makeControl(identity: string, policy?: PdfDocumentIndexPolicy): ReaderIndexingControl
-  render(control?: ReaderIndexingControl): Promise<void>
+  render(control?: ReaderIndexingControl, reusable?: boolean): Promise<void>
   button(label: string): HTMLButtonElement
   toggle(label: string): HTMLInputElement
   click(element: HTMLElement): Promise<void>
@@ -50,10 +50,10 @@ async function withSettings(run: (fixture: {
       configure: policy => request('configure', policy), useDefaults: () => request('defaults') },
   })
   let control = makeControl('session:document')
-  const render = async (next = control) => {
+  const render = async (next = control, reusable = false) => {
     control = next
     await act(async () => root.render(React.createElement(DocumentIndexSettings, {
-      key: control.configuration?.identity ?? 'legacy', control, t,
+      key: control.configuration?.identity ?? 'legacy', control, reusable, t,
     })))
   }
   const button = (label: string) => {
@@ -96,6 +96,12 @@ async function withSettings(run: (fixture: {
 
 test('the PDF sidebar contains only two independent content switches and never chooses or configures engines', async () => {
   await withSettings(async f => {
+    const disclosure = f.container.querySelector('details')!
+    assert.equal(disclosure.open, false)
+    const summary = disclosure.querySelector('summary')!
+    assert.match(summary.textContent!, /Index content.*Original text/)
+    await f.click(summary)
+    assert.equal(disclosure.open, true)
     assert.equal(f.container.querySelectorAll('input[type="checkbox"]').length, 2)
     assert.equal(f.container.querySelector('select,input:not([type="checkbox"]),textarea'), null)
     assert.doesNotMatch(f.container.textContent ?? '', /Embedding engine|OCR engine|Image understanding engine|endpoint|API key|Provider|Model/)
@@ -104,6 +110,7 @@ test('the PDF sidebar contains only two independent content switches and never c
     assert.deepEqual(f.calls, [{ kind: 'configure', policy: scanned }])
     assert.equal(f.button('Update index').disabled, true)
     await f.accept(scanned)
+    assert.match(summary.textContent!, /Original text · OCR/)
     await f.click(f.toggle(imageLabel))
     const visual = { ...scanned, indexImageDescriptions: true }
     assert.deepEqual(f.calls.at(-1), { kind: 'configure', policy: visual })
@@ -115,6 +122,33 @@ test('the PDF sidebar contains only two independent content switches and never c
     assert.deepEqual(f.work, { starts: 0, rebuilds: 0 }, 'saving switches must not start model work')
     await f.click(f.button('Update index'))
     await f.click(f.button('Rebuild index'))
+    assert.deepEqual(f.work, { starts: 1, rebuilds: 1 })
+  })
+})
+
+test('a reusable index exposes one maintenance action and keeps active work outside the folded content settings', async () => {
+  await withSettings(async f => {
+    const control = f.control()
+    await f.render({ ...control, taskState: 'ready' }, true)
+    const disclosure = f.container.querySelector('details')!
+    assert.equal(disclosure.open, false)
+    assert.equal(f.container.querySelector('.dsh-pdf-index-primary-action'), null)
+    assert.equal(f.button('Rebuild index').closest('details'), null)
+    await f.click(f.button('Rebuild index'))
+    assert.deepEqual(f.work, { starts: 0, rebuilds: 1 })
+
+    let cancelled = false
+    await f.render({ ...control, taskState: 'running', statusLabel: 'Reading new pages…',
+      progress: '25/326', onCancel() { cancelled = true } }, true)
+    assert.match(f.container.querySelector('[role="status"]')!.textContent!, /Reading new pages/)
+    assert.equal(f.container.querySelector('.dsh-pdf-index-task-progress')!.textContent, '25/326')
+    assert.equal(f.container.querySelector('.dsh-pdf-index-primary-action'), null)
+    await f.click(f.button('Cancel indexing'))
+    assert.equal(cancelled, true)
+
+    await f.render({ ...control, taskState: 'cancelled', label: 'Resume indexing', statusLabel: 'Indexing cancelled' }, true)
+    assert.equal(f.button('Resume indexing').closest('details'), null)
+    await f.click(f.button('Resume indexing'))
     assert.deepEqual(f.work, { starts: 1, rebuilds: 1 })
   })
 })
@@ -211,8 +245,7 @@ test('global engine disable leaves document content choices editable but hides m
     assert.equal([...f.container.querySelectorAll('button')].some(button => /Update index|Rebuild index/.test(button.textContent ?? '')), false)
     assert.equal(f.container.querySelector('.dsh-pdf-index-impact'), null)
     assert.doesNotMatch(f.container.textContent ?? '', /existing index is still using its previous settings|Update to encode/)
-    assert.match(f.container.textContent ?? '', /Settings saved/)
-    assert.match(f.container.textContent ?? '', /Engines are configured in PDF Settings/)
+    assert.doesNotMatch(f.container.textContent ?? '', /Settings saved/)
     await f.click(f.toggle(scanLabel))
     assert.deepEqual(f.calls, [{ kind: 'configure', policy: { ...defaults, indexScanPages: true } }])
     await f.accept({ ...defaults, indexScanPages: true })
@@ -231,5 +264,23 @@ for (const late of ['accepted', 'rejected', 'unaccepted'] as const) test(`a diff
     assert.equal(f.container.querySelector('[role="alert"]'), null)
     assert.equal(f.calls.length, 1)
     assert.deepEqual(f.work, { starts: 0, rebuilds: 0 })
+  })
+})
+
+test('apply-update action inside settings uses updateDisabled or falls back to disabled', async () => {
+  await withSettings(async f => {
+    let updates = 0
+    const control = f.control()
+    await f.render({ ...control, disabled: false, onUpdate() { updates++ } })
+    const summary = f.container.querySelector<HTMLElement>('details summary')!
+    await f.click(summary)
+    const apply = f.button('Apply new settings and update index')
+    assert.equal(apply.disabled, false)
+    await f.click(apply)
+    assert.equal(updates, 1)
+    await f.render({ ...control, disabled: true, onUpdate() { updates++ } })
+    assert.equal(f.button('Apply new settings and update index').disabled, true)
+    await f.render({ ...control, disabled: false, updateDisabled: true, onUpdate() { updates++ } })
+    assert.equal(f.button('Apply new settings and update index').disabled, true)
   })
 })

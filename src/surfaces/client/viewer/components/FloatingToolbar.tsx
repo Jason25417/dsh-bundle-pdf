@@ -15,7 +15,7 @@ interface FloatingToolbarProps {
 export function FloatingToolbar({ viewport, getAnchor, label, children, active = true, preserveTextSelection, className }: FloatingToolbarProps) {
   const toolbar = useRef<HTMLDivElement>(null)
   const anchor = useRef(getAnchor)
-  const refresh = useRef<(() => void) | undefined>()
+  const refresh = useRef<(() => void) | undefined>(undefined)
   anchor.current = getAnchor
   useLayoutEffect(() => {
     const element = toolbar.current

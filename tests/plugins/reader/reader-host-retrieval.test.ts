@@ -31,6 +31,8 @@ test('Host retrieval reauthorizes cached jobs and preserves full-document index 
       await writeFile(path, bytes)
       const sessionId = 'retrieval-owner', agent = { session: { id: sessionId, header: {} } }
       const tools = new Map<string, Tool>(), services = new Map<string, unknown>()
+      type IndexRoute = { path: string; fetch(req: Request): Promise<Response> }
+      const routes = new Map<string, IndexRoute>()
       const domains = new Map<string, Map<string, unknown>>()
       const effects: Array<() => void | Promise<void>> = []
       const resolvedAgents: string[] = [], commands: string[] = []
@@ -106,7 +108,7 @@ test('Host retrieval reauthorizes cached jobs and preserves full-document index 
             delete: async (key: string) => { values.delete(key) }, entries: () => values.entries() }),
           async close() {} }
         } },
-        connection: { fetch: { register: () => async () => {} } },
+        connection: { fetch: { register(route: IndexRoute) { routes.set(route.path, route); return async () => { routes.delete(route.path) } } } },
         tools: { register(tool: Tool) { tools.set(tool.name, tool) } },
         reflect: { provide(key: string, value: unknown) { services.set(key, value); return () => {} } },
         inject: () => ({ async dispose() {} }),
@@ -130,6 +132,24 @@ test('Host retrieval reauthorizes cached jobs and preserves full-document index 
         updateVolatile(config.embeddingEngine, parseConfig({ embeddingEngine: 'fixture' }).embeddingEngine)
         const opened = await tools.get('pdf_open')!.execute({ path }, execution) as { documentId: string }
         await new Promise<void>(resolve => setImmediate(resolve))
+        const indexAction = async (action: string) => {
+          const route = routes.get('/api/pdf.indexing')!
+          const response = await route.fetch(new Request('http://localhost/api/pdf.indexing', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ type: 'client-request', method: 'pdf.indexing', rpcId: 'test',
+              payload: { action, sessionId, ...(action !== 'status' && { documentId: opened.documentId }) } }),
+          }))
+          const body = await response.json() as { result: { ok: boolean; value: { tasks: { state: string }[] } } }
+          assert.equal(body.result.ok, true, JSON.stringify(body.result))
+          return body.result.value.tasks[0]?.state
+        }
+        assert.equal(await indexAction('status'), undefined)
+        await indexAction('start')
+        const deadline = Date.now() + 60_000
+        while (await indexAction('status') !== 'ready') {
+          assert.ok(Date.now() < deadline, 'explicit build did not complete')
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
         type SearchResult = { status: string; candidates: unknown[]; searchId: string; hasMore: boolean;
           coverage: { indexedPages: number; embeddedChunks: number; totalChunks: number } }
         let warm = await tools.get('pdf_semantic_search')!.execute({ documentId: opened.documentId,

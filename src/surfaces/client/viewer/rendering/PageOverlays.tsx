@@ -241,7 +241,7 @@ export interface PageContextOverlaysProps {
   explanationExcerpts?: readonly ExplanationExcerpt[]
   explanationDraft?: { index: number; fragment: ReaderSelection['fragments'][number] }
   ocrWords: readonly PdfOcrTextPart[]
-  ocrHost: RefObject<HTMLDivElement>
+  ocrHost: RefObject<HTMLDivElement | null>
   keyboardLinks: readonly PdfLink[]
   drag: { x: number; y: number; endX: number; endY: number } | null
   followLink(link: PdfLink): void

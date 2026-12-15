@@ -22,13 +22,13 @@ const catalogSchema = z.object({
 const modalitiesSchema = z.object({ inputModalities: z.array(z.string().min(1).max(64)).min(1).max(16).optional() })
 const failure = (code: string, message: string) => Object.assign(new Error(message), { code })
 
-export interface PdfModelOptionsController { modelCatalog?(): Promise<unknown> }
+export interface PdfModelOptionsController { catalog?(): Promise<unknown> }
 export interface PdfModelOptionsLlm {
   resolveModelInfo(provider: string, model: string, signal: AbortSignal): Promise<unknown>
 }
 
 /** Read the official DSH catalog without selecting a conversation model or running inference. */
-export function createPdfModelOptions(controller: PdfModelOptionsController,
+export function createPdfModelOptions(controller: () => PdfModelOptionsController | undefined,
   llm: () => PdfModelOptionsLlm | undefined, lifetime: AbortSignal) {
   const tasks = new Map<AbortController, PdfModelOptionsController>()
   return async (payload: unknown, signal: AbortSignal): Promise<ModelOptionsCatalog> => {
@@ -36,16 +36,17 @@ export function createPdfModelOptions(controller: PdfModelOptionsController,
     const modality = purpose === 'translation' ? 'text' : 'image'
     const active = AbortSignal.any([signal, lifetime])
     active.throwIfAborted()
+    const catalogController = controller()
     const runtime = llm()
-    if (!controller.modelCatalog || !runtime) {
+    if (!catalogController?.catalog || !runtime) {
       throw failure('pdf/model-catalog-unavailable', 'This Host cannot list configured models.')
     }
-    return engineProbe(tasks, controller, active, {
+    return engineProbe(tasks, catalogController, active, {
       cancelled: () => failure('pdf/model-catalog-cancelled', 'Model loading was cancelled.'),
       timeout: () => failure('pdf/model-catalog-timeout', 'Model loading timed out.'),
     }, async probe => {
       let catalog: z.infer<typeof catalogSchema>
-      try { catalog = catalogSchema.parse(await controller.modelCatalog!()) }
+      try { catalog = catalogSchema.parse(await catalogController.catalog!()) }
       catch {
         probe.throwIfAborted()
         throw failure('pdf/model-catalog-unavailable', 'The configured model catalog is unavailable.')

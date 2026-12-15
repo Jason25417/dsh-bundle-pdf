@@ -26,6 +26,8 @@ test('cooperative quanta let a cached document finish before a large OCR documen
       if (++largeSlices === 1) { await first.promise; return false }
       await last.promise; return true
     }, onDiagnostic: event => { events.push(event) } })
+  prefetch.start('session', 'large')
+  prefetch.start('session', 'cached')
   try {
     await turn()
     const occurrence = prefetch.status().documents.find(entry => entry.id === 'large')!.occurrence
@@ -41,8 +43,8 @@ test('cooperative quanta let a cached document finish before a large OCR documen
   } finally { first.resolve(); last.resolve(); await prefetch.dispose() }
 })
 
-test('manual requests overtake automatic work but a repeated stream cannot starve an admitted document', async () => {
-  const documents = [document('first'), document('automatic'), document('manual-a'), document('manual-b')]
+test('new manual requests cannot starve an earlier admitted document', async () => {
+  const documents = [document('first'), document('earlier'), document('manual-a'), document('manual-b')]
   const calls: string[] = [], gates = Array.from({ length: 5 }, deferred)
   const prefetch = createRetrievalPrefetch({ documents: () => documents, selection: () => ({ identity: 'engine' }), prepare: legacyPrepare,
     async prepareSlice(_sessionId, input) {
@@ -50,6 +52,8 @@ test('manual requests overtake automatic work but a repeated stream cannot starv
       await gates[index]!.promise
       return false
     } })
+  prefetch.start('session', 'first')
+  prefetch.start('session', 'earlier')
   try {
     await turn()
     const before = prefetch.status().documents.map(entry => [entry.id, entry.occurrence])
@@ -61,8 +65,8 @@ test('manual requests overtake automatic work but a repeated stream cannot starv
     assert.equal(calls[2], 'manual-b')
     prefetch.start('session', 'manual-a')
     gates[2]!.resolve(); await turn(); await turn()
-    assert.equal(calls[3], 'automatic', 'after two boosts, the oldest admitted automatic task must run')
-    assert.deepEqual(prefetch.status().documents.map(entry => [entry.id, entry.occurrence]), before,
+    assert.equal(calls[3], 'earlier', 'after two boosts, the oldest admitted task must run')
+    assert.deepEqual(prefetch.status().documents.slice(0, before.length).map(entry => [entry.id, entry.occurrence]), before,
       'boosting an existing task does not replace its durable occurrence')
   } finally {
     const drain = prefetch.dispose()
@@ -80,6 +84,8 @@ test('cancelling a yielded quantum preserves its stopped occurrence and does not
       if (input.documentId === 'yielded') return false
       await gate.promise; return true
     }, onDiagnostic: event => { events.push(event) } })
+  prefetch.start('session', 'yielded')
+  prefetch.start('session', 'blocking')
   try {
     await turn(); await turn()
     assert.deepEqual(calls, ['yielded', 'blocking'])
@@ -100,12 +106,15 @@ test('source replacement during a noncooperative quantum drains the old work bef
       if (calls.length === 1) await gate.promise
       return true
     }, onDiagnostic: event => { events.push(event) } })
+  prefetch.start('session', 'changing')
   try {
     await turn()
     documents[0]!.sourceDigest = 'source-2'; documents[0]!.contentVersion = 'content-2'; prefetch.refresh(); await turn()
     assert.equal(calls.length, 1)
     assert.equal(calls[0]!.aborted, true)
     gate.resolve(); await turn()
+    assert.equal(calls.length, 1)
+    prefetch.start('session', 'changing'); await turn()
     assert.equal(calls.length, 2)
     assert.equal(prefetch.status().documents[0]!.state, 'ready')
     assert.deepEqual(events.filter(event => event.event === 'cancelled').map(event => event.reason), ['replaced'])
@@ -120,6 +129,7 @@ test('disposal drains an active sliced operation even if it ignores cancellation
     prepare: legacyPrepare, async prepareSlice(_sessionId, _input, signal) {
       active = signal; entered.resolve(); await gate.promise; return false
     } })
+  prefetch.start('session', 'large')
   await entered.promise
   const draining = prefetch.dispose().then(() => { finished = true })
   assert.equal(active.aborted, true)
@@ -143,12 +153,15 @@ test('a burst of manual requests remains within the document budget and preserve
       if (input.documentId === 'active') await gate.promise
       return true
     } })
+  prefetch.start('session', 'active')
   try {
     await turn()
     brokenSelection = true
     assert.throws(() => prefetch.start('session', 'middle'), { code: 'pdf/retrieval-engine-unavailable' })
     brokenSelection = false
-    prefetch.start('session', 'middle'); prefetch.start('session', 'last')
+    assert.throws(() => prefetch.start('session', 'middle'), { code: 'pdf/retrieval-busy' })
+    gate.resolve(); await turn()
+    prefetch.start('session', 'last')
     assert.equal(prefetch.status().documents.length, 1)
     assert.equal(prefetch.status().documents[0]!.id, 'last')
     gate.resolve(); await turn()
@@ -174,6 +187,7 @@ test('vector work counts accumulate once across quanta, remain bounded while res
     }, onDiagnostic(event) {
       if (event.event === 'progress') counts.push([event.progress?.computedChunks, event.progress?.reusedChunks])
     } })
+  prefetch.start('session', 'book')
   try {
     await turn(); await turn()
     assert.deepEqual(counts, [[2, 1], [2, 1], [1, 0], [2, 1], [3, 1], [3, 1], [4, 1]],

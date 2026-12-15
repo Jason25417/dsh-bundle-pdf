@@ -3,7 +3,9 @@ import test from 'node:test'
 import { blankPdf as blankFixturePdf } from '../../../fixtures/plain-pdf.ts'
 import { Context } from '@deepseek-ai/cordis'
 import ToolsService, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import Storage, { type KvUnit } from '@deepseek-ai/dsh-storage'
@@ -37,9 +39,11 @@ test('published DSH native tool pipeline dispatches PDF tools and removes their 
     },
   })
   try {
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolsService)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     const owner = ctx.plugin({
       name: 'pdf-runtime-compatibility', inject: ['tools'],
       apply(scoped: Context) {
@@ -82,7 +86,7 @@ test('published DSH native tool pipeline dispatches PDF tools and removes their 
     const invalid = await run('pdf_current', { unexpected: true })
     assert.equal(invalid.isError, true, 'the executor preserves PDF argument validation failures')
     await owner.dispose()
-    assert.ok(!ctx.tools.schemas().some(tool => tool.name.startsWith('pdf_')))
+    assert.ok(!ctx.tools.getAll().some(tool => tool.name.startsWith('pdf_')))
     assert.equal((await run('pdf_current', {})).isError, true)
   } finally {
     await ctx.fiber.dispose()

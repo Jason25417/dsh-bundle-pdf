@@ -133,7 +133,7 @@ function Fixture() {
         onNavigatePage={page => { setCurrentPage(page); setPageInput(String(page)); calls.push(`page:${page}`) }}
         onStepPage={page => { setCurrentPage(page); setPageInput(String(page)); calls.push(`page:${page}`) }}
         onNavigateDestination={record('bookmark-jump')} t={t}
-        panels={Object.fromEntries((['annotations', 'search', 'translation', 'ocr'] as const).map(section => [section,
+        panels={Object.fromEntries((['annotations', 'search', 'index', 'translation', 'ocr'] as const).map(section => [section,
           <ScrollablePanel key={section} title={t(`reader.sidebar.${section}`)} verticalLabel="Scroll panel" horizontalLabel="Scroll panel horizontally">
             {section === 'search' && <form><input aria-label="Search PDF" defaultValue="context" /><button type="button">Search</button></form>}
             {Array.from({ length: 20 }, (_, index) => <p key={index} style={{ padding: '0 12px' }}>

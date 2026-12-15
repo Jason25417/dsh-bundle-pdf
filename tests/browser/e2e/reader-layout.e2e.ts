@@ -453,7 +453,7 @@ it('lets the left tool rail coexist with selection actions, full annotation acti
   } finally { await browser.close() }
 }, 60_000)
 
-it('keeps all six real sidebar panel headings above scrolling content at narrow widths and low heights (layout regression)', async () => {
+it('keeps all sidebar panel headings above scrolling content at narrow widths and low heights (layout regression)', async () => {
   const bundle = await build({ entryPoints: [join(ROOT, 'tests/surfaces/client/viewer/fixtures/sidebar-panel-layout.web.fixture.tsx')],
     bundle: true, write: false, format: 'iife', platform: 'browser' })
   const css = await Promise.all(['reader.css', 'reading-sidebar.css'].map(file => readFile(join(ROOT, 'src/surfaces/client', file), 'utf8')))
@@ -473,7 +473,7 @@ it('keeps all six real sidebar panel headings above scrolling content at narrow 
     await page.addStyleTag({ content: `:root { --dsw-alias-bg-base:#f5f5f5; --dsw-alias-bg-layer-1:#fff; --dsw-alias-bg-layer-2:#f6f6f6; --dsw-alias-label-primary:#222; --dsw-alias-label-secondary:#666; --dsw-alias-border-l2:#ddd; --dsw-alias-link:#4278ed; --dsw-alias-bg-document-preview:#edf0f3; } html,body { margin:0; height:100%; } ${css.join('\n')}` })
     await page.addScriptTag({ content: bundle.outputFiles[0]!.text })
     await page.locator('[data-layout-panel="translation"] .dsh-pdf-translation-text').waitFor()
-    const sections = ['pages', 'bookmarks', 'annotations', 'search', 'translation', 'ocr'] as const
+    const sections = ['pages', 'bookmarks', 'annotations', 'search', 'index', 'translation', 'ocr'] as const
     const actions = () => page.evaluate(() => (window as typeof window & {
       __pdfSidebarPanelLayoutFixture: { actions(): string[] }
     }).__pdfSidebarPanelLayoutFixture.actions())
@@ -552,6 +552,12 @@ it('keeps all six real sidebar panel headings above scrolling content at narrow 
           await heading.locator('select').selectOption('Text')
           expect(await heading.locator('select').inputValue()).toBe('Text')
         } else if (section === 'search') await panel.locator('form button').click()
+        else if (section === 'index') {
+          const row = panel.getByRole('listitem').last()
+          await row.getByRole('button', { name: 'Delete index' }).click()
+          await row.getByRole('button', { name: 'Cancel' }).press('Escape')
+          expect(await row.getByRole('button', { name: 'Delete index' }).isVisible()).toBe(true)
+        }
         else if (section === 'ocr') await panel.getByRole('button', { name: 'Copy transcript', exact: true }).click()
         else {
           await heading.locator('button').click()
@@ -694,7 +700,7 @@ it('keeps all PDF sidebar sections aligned and usable at the minimum width', asy
     expect(opaqueSurfaces[1].container).toBe(opaqueSurfaces[0].container)
     expect(await sidebar.evaluate(element => getComputedStyle(element).backgroundColor)).toBe('rgba(0, 0, 0, 0)')
     await page.emulateMedia({ contrast: 'no-preference' })
-    const sections = ['Pages', 'Bookmarks', 'Annotations', 'Search', 'Translation', 'OCR'] as const
+    const sections = ['Pages', 'Bookmarks', 'Annotations', 'Search', 'Index', 'Translation', 'OCR'] as const
     let baseline: { top: number; left: number; height: number; fontSize: string; paginationTop: number } | undefined
     for (const name of sections) {
       await reader.getByRole('tab', { name, exact: true }).click()

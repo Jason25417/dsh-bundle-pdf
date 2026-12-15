@@ -9,6 +9,8 @@ import type { SharedRetrievalSource } from './shared-source.js'
 type LoadedPage = NonNullable<Awaited<ReturnType<typeof readIndexPage>>>
 
 export interface EmbeddingPipelineIndex {
+  ownerLease?: string
+  documentPath: string
   persistentKey: string
   generation: string
   provider?: Pick<RetrievalEmbedding, 'dimensions' | 'maxBatchSize' | 'maxInputCharacters'>
@@ -122,7 +124,8 @@ export async function embedIndexStep(
       const key = retrievalCacheKey('vector', modelKey, 'document', digest(chunk.text))
       const equivalent = rows.get(key)
       if (equivalent) { equivalent.targets.push({ frame, chunk }); continue }
-      const cached = await readCachedVectorRecord(context.cache ?? context.storage, key, provider.dimensions)
+      const cached = await readCachedVectorRecord(context.cache ?? context.storage, key, provider.dimensions,
+        { key: index.persistentKey, generation: index.generation, documentPath: index.documentPath, ownerLease: index.ownerLease })
       source.check()
       recordIndexPerformance({ stage: 'vector-cache', durationMs: 0, records: 1, cacheHit: !!cached })
       if (cached) assign(frame, chunk, cached.record, key)

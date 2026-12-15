@@ -6,7 +6,7 @@ import { pageIndexAtOffset, wheelZoomReflow, windowLayout } from '../rendering/w
 
 export interface ReaderPageTrackingOptions {
   snapshot: WorkspaceSnapshot | null
-  readerElement: RefObject<HTMLDivElement>
+  readerElement: RefObject<HTMLDivElement | null>
   scrollportRef: RefCallback<HTMLElement>
 }
 

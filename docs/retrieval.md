@@ -59,7 +59,7 @@ them together.
 
 ### Per-document content choices
 
-Search → **Current PDF index** saves two switches per PDF path:
+The reader sidebar’s **Index** tab saves two switches per PDF path:
 
 - **Text recognition (OCR)** (`indexScanPages`, default `true`) recognizes
   scanned pages that have no readable native text using the globally selected OCR
@@ -73,19 +73,22 @@ themselves. Global engine selections and connections belong to PDF settings;
 these two document preferences determine which extra content is indexed. New
 documents inherit the current defaults. The saved document record contains only
 these two content choices. Facade resolves the current engine configuration for
-each operation and uses the matching derived index cache. A cache miss is built
-while searching or preparing. Globally selecting `none` for
+each operation and uses the matching derived index cache. When the required index is missing, start a build in the Index tab. Globally selecting `none` for
 embeddings disables semantic indexing immediately without deleting stored
 content or document preferences.
 
 ## Index, storage and recovery
 
-Opening a PDF in the Reader or with `pdf_open` can schedule background
-preparation when the current configuration enables an available embedding provider. The
-open call does not wait for indexing. An early search may continue the remaining
-work. Background preparation and foreground search share page content, vectors
-and build jobs; authorization is still checked for each Session. An index is
-derived data, never an access grant or a second PDF working copy.
+Open the **Index** tab to inspect cached indexes for the current PDF. Each entry
+shows the embedding model, page range, content options and reuse status. Start,
+resume or rebuild explicitly in this tab. Opening a file, checking its status,
+changing settings or searching leaves an unbuilt index idle. A rebuild can run
+while searches continue to use a compatible completed generation.
+
+Delete an individual entry to stop its build and remove its checkpoints and
+exclusive vectors. Other indexes retain their shared vectors. A deleted index
+can be built again from the Index tab. Earlier caches are adopted when their
+identity can be verified against this PDF and its current configuration.
 
 Background slices check the source before and after each batch. An unchanged
 local file version can reuse its verified content digest after a fresh path,
@@ -99,7 +102,7 @@ those records. Within the same canonical path and page number, an unchanged
 page fingerprint reuses native text, OCR and image descriptions. The fingerprint
 includes the page program, resources, geometry and shared rendering dependencies.
 An annotation, comment or bookmark save keeps a verified ready index ready.
-Content edits build a new index for the current page order, reusing unchanged
+After content edits, a manual build uses the current page order and reuses unchanged
 page layers and compatible vectors. A page without a verified fingerprint uses
 the exact file digest for reuse. Raw source versions still fence evidence,
 authorization and in-flight searches.
@@ -130,7 +133,7 @@ the current PDF's structure again while reusing validated extraction and vector
 artifacts. PDF settings → **Clear all index caches** is a separate profile-wide
 operation that discards the derived results and active search continuations;
 it does not delete PDF files, drafts or saved document policies. A reset drains
-background work before eligible open documents resume. Interrupted external
+active work. Eligible documents stay idle until the next manual build. Interrupted external
 model calls may finish after cancellation, and output not yet durably written
 may need recomputation.
 
@@ -145,13 +148,13 @@ exhaustion are explicit storage failures, not silent empty search results.
 
 ## Search and evidence
 
-Start `pdf_semantic_search` with `documentId`, `query` and optional `terms`,
-`mode`, `topK`, `fromPage` and `maxPages`. It returns an opaque `rel_…` `searchId`
-and `hasMore`. While `hasMore` is true, continue the **same tool** with only
-`{"searchId":"rel_…"}`; Host retains the original request and indexing progress.
-`building` reports progress, not global rankings. `incomplete` can report
-partial candidates and failed pages; only `complete` covers the requested
-scope. Inspect `effectiveMode`, `coverage` and quality warnings before claiming
+Check `pdf_status` before searching. Supply the same `fromPage` and `maxPages` to check a specific page range. Start `pdf_semantic_search` with
+`documentId`, `query` and optional `topK`, `fromPage` and `maxPages`.
+The search reads a compatible completed index covering the requested pages.
+An index covering the whole PDF also supports a restricted page range.
+When an index is missing, incompatible or incomplete, the reader’s Index tab
+shows the reason and available actions. Only the query itself is embedded
+during a semantic search. Inspect coverage and quality warnings before claiming
 that a document was fully searched.
 
 `pdf_keyword_search` is separate literal matching. Its initial call uses
@@ -178,7 +181,7 @@ Production uses at most four active retrieval runtimes. Each allows two resident
 index summaries, 64 MiB of accounted working metadata/current-page data, two
 build jobs and eight admitted queries; each index is capped at 20,000 chunks.
 An indexing step processes at most 20 pages and four embedding batches before
-yielding. Background preparation tracks at most 64 open PDFs and advances one
+yielding. Manual preparation tracks at most 64 admitted PDFs and advances one
 document at a time. Admission/cache accounting is not a process-memory bound;
 native PDFium and external model operations are not preempted mid-call.
 

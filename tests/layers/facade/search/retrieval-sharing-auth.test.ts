@@ -8,7 +8,7 @@ import { defaultSettings } from '../../../../src/shared/contracts.ts'
 
 const signal = new AbortController().signal
 function fixture() {
-  const snapshots = new Map(['a', 'b'].map(owner => [owner, {
+  const snapshots = new Map<string, HostWorkspaceSnapshot>(['a', 'b'].map(owner => [owner, {
     id: `document-${owner}`, path: `/session-${owner}/same-content.pdf`, bytes: new Uint8Array([1, 2, 3]),
     sourceVersion: `source-${owner}`, contentVersion: 'content-v1', revision: owner === 'a' ? 3 : 17,
     dirty: owner === 'b', conflict: false, canUndo: owner === 'b', canRedo: false,
@@ -139,5 +139,34 @@ test('Host reuses provider-declared encoding identity across connection configur
     assert.equal(shared.indexGeneration, second.indexGeneration)
     assert.equal(f.state.documents, 1)
     assert.equal(shared.documentId, 'document-b')
+  } finally { await f.retrieval.dispose(); f.registry.dispose() }
+})
+
+test('catalog inspection and deletion reject protected or revoked documents before engine access or job cancellation', async () => {
+  const f = fixture()
+  try {
+    await f.retrieval.prepare('a', { documentId: 'document-a' }, signal)
+    const id = (await f.retrieval.inspectIndexes('a', 'document-a', signal)).reusableKey!
+    let drains = 0
+    const actions = [
+      () => f.retrieval.inspectIndexes('b', 'document-b', signal),
+      () => f.retrieval.deleteIndex('b', 'document-b', id, signal, async () => { drains++ }),
+    ]
+    f.state.resolution = 'revoked'
+    for (const action of actions) {
+      f.state.events.length = 0
+      await assert.rejects(action(), /File access revoked/)
+      assert.deepEqual(f.state.events, ['retain:b'])
+    }
+    f.state.resolution = 'matching'
+    f.snapshots.get('b')!.document.encrypted = true
+    for (const action of actions) {
+      f.state.events.length = 0
+      await assert.rejects(action(), { code: 'pdf/document-protected' })
+      assert.deepEqual(f.state.events, ['retain:b', 'release:b'])
+    }
+    assert.equal(drains, 0)
+    assert.equal(f.state.pins, 0)
+    assert.equal((await f.retrieval.inspectIndexes('a', 'document-a', signal)).reusableKey, id)
   } finally { await f.retrieval.dispose(); f.registry.dispose() }
 })

@@ -65,7 +65,7 @@ export interface ReaderToolbarActions {
 /** Visual controls only; application commands and navigation locks stay in Reader. */
 export function ReaderToolbar({ t, menuRef, state, actions, mode, explanation, statuses = [] }: {
   t(key: string): string
-  menuRef: React.RefObject<HTMLDetailsElement>
+  menuRef: React.RefObject<HTMLDetailsElement | null>
   state: ReaderToolbarState
   actions: ReaderToolbarActions
   mode?: ReaderModeStatus | null

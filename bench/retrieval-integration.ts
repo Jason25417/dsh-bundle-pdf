@@ -148,7 +148,7 @@ let runtime!: ReturnType<typeof createRuntime>
 try {
   runtime = createRuntime()
   const opened = await runtime.run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
-  const cold = await measured(() => runtime.search(opened.documentId))
+  const cold = await measured(() => runtime.prepare(opened.documentId))
   assert.ok(cold.metrics.embedding.documents > 0)
   const warm = await measured(() => runtime.search(opened.documentId))
   assert.equal(warm.metrics.embedding.documents, 0, 'Warm searches must reuse document vectors')
@@ -193,18 +193,18 @@ try {
   const preparedQuery = await measured(() => runtime.search(reopened.documentId))
   assert.equal(preparedQuery.metrics.embedding.documents, 0, 'The first search must reuse prepared document vectors')
   assert.equal(preparedQuery.result.steps, 1)
-  // Force a real continuation without introducing a large or private document:
-  // six pages exceed four one-input embedding batches in a single indexing step.
+  // A manual build can take several quanta even though the following search is read-only.
   await runtime.dispose()
   runtime = createRuntime(1)
   // Changing batching alone reuses a matching document index. Clear explicitly
-  // so this separate probe exercises a genuine unfinished indexing cursor.
+  // to exercise a new manual build with one-input embedding batches.
   await runtime.rebuild()
   const continuationDocument = await runtime.run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
+  await runtime.prepare(continuationDocument.documentId)
   const continued = await runtime.search(continuationDocument.documentId)
-  assert.ok(continued.steps > 1, 'The real model probe must exercise ID-only continuation')
+  assert.equal(continued.steps, 1, 'Searching a completed index does not require an indexing continuation')
   assert.equal(runtime.workspace.writes(), 0)
-  const output = { benchmark: 'real-pdfium-local-embedding-integration-v2', ...environmentMetadata(),
+  const output = { benchmark: 'real-pdfium-local-embedding-integration-v3', ...environmentMetadata(),
     sdk: values.sdk, model, fixture: { kind: 'synthetic-generated', pages: paragraphs.length, bytes: bytes.length },
     coldIndex: cold.metrics, warmQuery: warm.metrics, annotation: annotation.metrics,
     afterAnnotation: afterAnnotation.metrics, reopenedCache: restored.metrics,
@@ -213,11 +213,11 @@ try {
     verified: { crossLanguageHitPage: 2, originalTextEvidence: true, exactReferenceAnnotation: true,
       sharedUiDraft: true, acknowledgedNavigation: true, originalFileWrites: 0, restoredCacheEmbeddings: 0,
       preparedQueryDocumentEmbeddings: 0, preparationQueryEmbeddings: 0,
-      shortIdContinuation: { steps: continued.steps, embeddingBatchSize: 1, onlySearchId: true, complete: true } },
+      singleBatchBuild: { searchSteps: continued.steps, embeddingBatchSize: 1, complete: true } },
     limitations: ['Cold means empty retrieval cache; the separate MLX service may already be warm.',
       'CPU/RSS cover this Node benchmark process, excluding the PDFium child and external MLX server.',
       'Index checkpoints and vectors survive closing and reopening the real atomic JSON file store; no DSH process restart or full desktop UI is mounted.',
-      'The continuation probe explicitly clears the derived store; changing batch size alone does not invalidate matching document vectors.',
+      'The single-batch probe explicitly clears the derived store; changing batch size alone does not invalidate matching document vectors.',
       'Navigation is an acknowledged Host contract, not a browser viewport or multi-level back interaction.',
       'Six synthetic text pages demonstrate the integration path, not general retrieval quality or large-document performance.'] }
   if (values.out) await writeFile(values.out, JSON.stringify(output, null, 2) + '\n')

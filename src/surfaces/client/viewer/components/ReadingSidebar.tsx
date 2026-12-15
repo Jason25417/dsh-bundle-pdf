@@ -5,7 +5,7 @@ import { PageThumbnailPanel, type PageThumbnailViewState } from './PageThumbnail
 import { readerPaneWidth } from '../rendering/reader-pane-layout.js'
 import { ToolbarTooltip } from './ToolbarTooltip.js'
 
-export const readingSidebarSections = ['pages', 'bookmarks', 'annotations', 'search', 'translation', 'ocr'] as const
+export const readingSidebarSections = ['pages', 'bookmarks', 'annotations', 'search', 'index', 'translation', 'ocr'] as const
 export type ReadingSidebarSection = typeof readingSidebarSections[number]
 
 export interface ReadingSidebarProps {
@@ -47,6 +47,8 @@ function SidebarIcon({ section }: { section: ReadingSidebarSection }) {
       <path d="M4 5h16v14H4zM7 9h4M7 12h7M7 15h5" /><path d="m16 10 1 1 2-2" />
     </> : section === 'annotations' ? <>
       <path d="m5 15 9-10 4 4-9 10H5v-4ZM12.5 6.5l4 4M4 22h16" />
+    </> : section === 'index' ? <>
+      <ellipse cx="12" cy="5.5" rx="7.5" ry="2.5" /><path d="M4.5 5.5v12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-12M4.5 11.5c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5" />
     </> : section === 'search' ? <>
       <circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" />
     </> : <path d="M6 3h12v18l-6-4-6 4V3Z" />}
@@ -139,7 +141,7 @@ export function ReadingSidebar({ activeSection: requestedSection, onSectionChang
   const root = useRef<HTMLElement>(null)
   const divider = useRef<HTMLDivElement>(null)
   const tabs = useRef(new Map<ReadingSidebarSection, HTMLButtonElement>())
-  const drag = useRef<{ pointerId: number; x: number; width: number }>()
+  const drag = useRef<{ pointerId: number; x: number; width: number } | undefined>(undefined)
   const frame = useRef(0)
   const resizeEndFrame = useRef(0)
   const requestedWidth = useRef(296)

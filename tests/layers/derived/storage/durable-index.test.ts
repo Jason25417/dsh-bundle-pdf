@@ -246,25 +246,27 @@ test('partial extraction checkpoints retry only the failed page and preserve suc
   } finally { await f.close() }
 })
 
-test('a concurrent repair cannot combine old coverage with newly replaced page representations in one search result', async t => {
+test('an incomplete generation rejects queries until a manual repair publishes its recovered page', async t => {
   const path = await directory(t), f = fixture(path, ['Stable first page.', 'Pending second page.'])
   let repaired = false
   f.ports.pages.read = async (_session, _document, page) => page === 1 ? { text: 'Stable first page.', source: 'pdf-text' }
     : repaired ? { text: 'Recovered needle-target OCR.', source: 'ocr' }
       : { text: 'Partial native text.', source: 'pdf-text', failure: { code: 'ocr/unavailable' } }
+  let queryEmbeddings = 0
   const original = f.provider.embed
-  let repairDuringQuery = true
+  f.provider.embed = async (texts, purpose, signal) => {
+    if (purpose === 'query') queryEmbeddings++
+    return original(texts, purpose, signal)
+  }
   try {
     await assert.rejects(f.service.prepare('reader', { documentId: 'doc' }), { code: 'pdf/retrieval-incomplete' })
-    f.provider.embed = async (texts, purpose, signal) => {
-      if (purpose === 'query' && repairDuringQuery) {
-        repairDuringQuery = false; repaired = true
-        await f.service.prepare('background-repair', { documentId: 'doc' }, signal)
-      }
-      return original(texts, purpose, signal)
-    }
+    const reads = [...f.reads]
     await assert.rejects(f.service.search('reader', { documentId: 'doc', query: 'needle-target', mode: 'hybrid' }),
-      { code: 'pdf/stale-reader' })
+      { code: 'pdf/index-not-ready' })
+    assert.equal(queryEmbeddings, 0)
+    assert.deepEqual([...f.reads], reads)
+    repaired = true
+    await f.service.prepare('reader', { documentId: 'doc' })
     const result = await f.service.search('reader', { documentId: 'doc', query: 'needle-target', mode: 'hybrid' })
     assert.equal(result.status, 'complete')
     assert.deepEqual(result.coverage.failedPages, [])
@@ -324,7 +326,9 @@ test('a missing shard cannot silently produce complete coverage from retained ru
     // left the bounded cache; keep the service's lightweight summary resident.
     for (let record = 0; record < 40; record++) await f.store.set(`eviction_${record}`, 'x'.repeat(2000))
     await assert.rejects(f.service.search('session', { documentId: 'doc', query: 'needle-target', mode: 'semantic' }),
-      { code: 'pdf/index-storage-missing' })
+      { code: 'pdf/index-not-ready' })
+    const inventory = await f.service.inspectIndexes('session', 'doc', new AbortController().signal)
+    assert.equal(inventory.indexes[0]?.state, 'damaged')
     const embedded = f.embedded.length, reads = [...f.reads]
     await f.service.prepare('session', { documentId: 'doc', rebuild: true, rebuildToken: 'repair-missing-shard' })
     const repaired = await f.service.search('session', { documentId: 'doc', query: 'needle-target', mode: 'semantic' })
@@ -349,7 +353,9 @@ test('a V2 summary can restore without geometry, while a query verifies immutabl
     await f.service.prepare('new-reader', { documentId: 'doc' })
     assert.equal(f.embedded.length, embedded); assert.deepEqual([...f.reads], reads)
     await assert.rejects(f.service.search('new-reader', { documentId: 'doc', query: 'needle-target', mode: 'semantic' }),
-      { code: 'pdf/index-storage-corrupt' }, 'a lightweight presence check cannot pass damaged content off as verified evidence')
+      { code: 'pdf/index-not-ready' }, 'damaged content cannot be admitted as verified evidence')
+    const inventory = await f.service.inspectIndexes('new-reader', 'doc', new AbortController().signal)
+    assert.equal(inventory.indexes[0]?.state, 'damaged')
     await f.service.prepare('new-reader', { documentId: 'doc', rebuild: true, rebuildToken: 'repair-immutable-content' })
     const result = await f.service.search('new-reader', { documentId: 'doc', query: 'needle-target', mode: 'semantic' })
     assert.equal(result.status, 'complete'); assert.equal(result.chunks[0]!.page, 1)

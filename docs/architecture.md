@@ -99,7 +99,7 @@ Host 从连接或工具执行上下文取得可信身份，再按文件资源会
 | 草稿 | `pdf_drafts_<namespace suffix>`，`format: 1`。启动和重应用时不打开草稿表。官方按记录存储的 JSON 和文件型 SQLite 后端按会话与路径对应的键读取操作记录，再按该记录的 `baseKey` 取回基线。旧草稿可内联原始字节，以 `sourceHash` 回退 `baselineId`，校验失败按 `pdf/draft-damaged` 处理 |
 | 阅读位置 | `pdf_positions_<namespace suffix>`；当前仍绑定源字节摘要 |
 | 证据 | `pdf_evidence_<namespace suffix>`；保存有界文字或受保护附件引用，不复制 PNG |
-| 文档索引偏好 | `pdf_index_policies_<namespace suffix>`；按规范路径保存两个内容开关及冻结的生效计划 |
+| 文档索引偏好 | `pdf_index_policies_<namespace suffix>`；按规范路径保存 OCR 和图像描述两个内容开关，执行时解析当前引擎配置 |
 | 完整索引与派生缓存 | `<DSH_HOME>/storages/dsh-plugin-pdf/<profile>/<namespace hash>/retrieval-v1/records.sqlite` |
 | 索引诊断 | `<DSH_HOME>/logs/dsh-plugin-pdf/<profile>/`，有界 JSONL 轮转；不记录正文、图片、原始模型响应或文件路径 |
 
@@ -119,7 +119,7 @@ SQLite 保存完整内容、向量和逐页检查点，内存只保留有界热�
 
 每份 PDF 只独立配置文字识别和视觉描述两个开关，引擎与连接配置由全局设置提供。目标计划与已生效计划分开：普通设置更新不删除已完成索引；明确更新才接纳新计划。`resume` 继续取消/失败任务原有计划和检查点，`start` 应用目标设置，重建是显式操作。全局停用是可逆门控，不删除持久结果。
 
-构建、手动请求和后台预建复用同一调度器及操作租约。查询逐页扫描并只保留有界候选；BM25 使用全文统计，语义查询使用对应向量。可用内容与失败页同时存在时保留候选和覆盖限制，不能宣称整体就绪。构建性能和测量方法见[性能证据](./performance.md)与[检索文档](./retrieval.md)。
+阅读器「索引」标签按文档展示持久索引与复用状态，只有用户发起的建立、继续或重建操作进入调度器。语义查询读取覆盖请求页段的完整已接纳代次，重建期间可继续使用兼容的旧代次。没有可用索引时返回原因。逐份删除会排空该索引的在途工作，回收检查点与独占向量，保留其他索引引用的数据。构建性能和测量方法见[性能证据](./performance.md)与[检索文档](./retrieval.md)。
 
 ## 证据与精确操作
 

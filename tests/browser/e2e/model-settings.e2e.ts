@@ -15,13 +15,13 @@ it('saves a text-only translation model independently of the image model and can
     page.on('pageerror', error => errors.push(error.message))
     const requests: object[] = []
     const signal = new AbortController().signal
-    const readModels = createPdfModelOptions({ async modelCatalog() {
+    const readModels = createPdfModelOptions(() => ({ async catalog() {
       return { groups: [{ id: 'fixture', name: 'Configured provider', models: [
         { id: 'text', name: 'Text only', reasoning: { defaultEffort: 'low',
           efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } },
         { id: 'vision', name: 'Visual' },
       ] }], failures: [] }
-    } }, () => ({ async resolveModelInfo(_provider, model) {
+    } }), () => ({ async resolveModelInfo(_provider, model) {
       return { inputModalities: model === 'text' ? ['text'] : ['text', 'image'] }
     } }), signal)
     await page.route('http://localhost/settings', route => route.fulfill({ contentType: 'text/html',

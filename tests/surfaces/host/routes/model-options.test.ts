@@ -15,7 +15,7 @@ const deferred = <T>() => {
 test('model options reuse the official catalog, retain provider order and only expose declared visual models', async () => {
   let catalogReads = 0
   const controller = {
-    async modelCatalog() {
+    async catalog() {
       catalogReads++
       return { default: { provider: 'a', model: 'text' }, groups: [
         { ...group('a', ['text', 'vision']), endpoint: 'not returned', models: [model('text'),
@@ -24,10 +24,9 @@ test('model options reuse the official catalog, retain provider order and only e
         group('b', ['other-vision']),
       ], failures: [], arbitraryData: 'not returned' }
     },
-    selectModel() { assert.fail('selecting a PDF engine model must not change the conversation') },
   }
   const seen: string[] = []
-  const read = createPdfModelOptions(controller, () => ({ async resolveModelInfo(provider, id, active) {
+  const read = createPdfModelOptions(() => controller, () => ({ async resolveModelInfo(provider, id, active) {
     seen.push(`${provider}/${id}`); assert.equal(active.aborted, false)
     return { inputModalities: id === 'text' ? ['text'] : ['text', 'image'], credentials: 'not returned' }
   } }), signal)
@@ -42,10 +41,10 @@ test('model options reuse the official catalog, retain provider order and only e
 })
 
 test('independently verified models survive partial failures and unknown capability never becomes visual support', async () => {
-  const read = createPdfModelOptions({ async modelCatalog() { return {
+  const read = createPdfModelOptions(() => ({ async catalog() { return {
     groups: [group('a', ['vision', 'unknown', 'broken']), group('text', ['plain'])],
     failures: [{ id: 'offline', name: 'Offline provider', message: 'Provider is unavailable: token=private' }],
-  } } }, () => ({ async resolveModelInfo(_provider, id) {
+  } } }), () => ({ async resolveModelInfo(_provider, id) {
     if (id === 'broken') throw new Error('Private URL and token must not reach the Client')
     if (id === 'unknown') return {}
     return { inputModalities: id === 'vision' ? ['image'] : ['text'] }
@@ -59,10 +58,10 @@ test('independently verified models survive partial failures and unknown capabil
 test('translation lists chat models with text or unspecified modalities and preserves reasoning choices', async () => {
   const reasoning = { efforts: [{ id: 'low', name: 'Low' }] }
   const text = { ...model('text'), reasoning }
-  const read = createPdfModelOptions({ async modelCatalog() { return {
+  const read = createPdfModelOptions(() => ({ async catalog() { return {
     groups: [{ ...group('a', []), models: [model('image'), text, model('mixed'), model('unspecified'), model('offline')] }],
     failures: [],
-  } } }, () => ({ async resolveModelInfo(_provider, id) {
+  } } }), () => ({ async resolveModelInfo(_provider, id) {
     if (id === 'offline') throw new Error('Private endpoint')
     if (id === 'unspecified') return {}
     return { inputModalities: id === 'mixed' ? ['text', 'image'] : [id] }
@@ -77,9 +76,9 @@ test('metadata fan-out is bounded and completion order cannot reorder the displa
   const gates = new Map<string, ReturnType<typeof deferred<{ inputModalities: string[] }>>>()
   for (let i = 0; i < 9; i++) gates.set(String(i), deferred())
   let active = 0, peak = 0
-  const read = createPdfModelOptions({ async modelCatalog() { return {
+  const read = createPdfModelOptions(() => ({ async catalog() { return {
     groups: [group('a', [...gates.keys()])], failures: [],
-  } } }, () => ({ async resolveModelInfo(_provider, id) {
+  } } }), () => ({ async resolveModelInfo(_provider, id) {
     active++; peak = Math.max(peak, active)
     try { return await gates.get(id)!.promise } finally { active-- }
   } }), signal)
@@ -96,19 +95,20 @@ test('metadata fan-out is bounded and completion order cannot reorder the displa
 
 test('invalid requests, absent public APIs and invalid catalogs fail explicitly before model calls', async () => {
   let reads = 0, probes = 0
-  const controller = { async modelCatalog() { reads++; return { groups: [], failures: [] } } }
+  const controller = { async catalog() { reads++; return { groups: [], failures: [] } } }
   const llm = () => ({ async resolveModelInfo() { probes++; return { inputModalities: ['image'] } } })
-  const read = createPdfModelOptions(controller, llm, signal)
+  const read = createPdfModelOptions(() => controller, llm, signal)
   await assert.rejects(read({ provider: 'forged' }, signal))
   await assert.rejects(read({ purpose: 'anything' }, signal))
   assert.equal(reads, 0)
   assert.deepEqual(modelOptionsRequestSchema.parse(undefined), {})
-  await assert.rejects(createPdfModelOptions({}, llm, signal)({}, signal), { code: 'pdf/model-catalog-unavailable' })
-  await assert.rejects(createPdfModelOptions(controller, () => undefined, signal)({}, signal), { code: 'pdf/model-catalog-unavailable' })
+  await assert.rejects(createPdfModelOptions(() => ({}), llm, signal)({}, signal), { code: 'pdf/model-catalog-unavailable' })
+  await assert.rejects(createPdfModelOptions(() => undefined, llm, signal)({}, signal), { code: 'pdf/model-catalog-unavailable' })
+  await assert.rejects(createPdfModelOptions(() => controller, () => undefined, signal)({}, signal), { code: 'pdf/model-catalog-unavailable' })
   for (const value of [null, { groups: [] }, { groups: [group('a', ['same', 'same'])], failures: [] },
     { groups: [group('a', ['one']), group('a', ['two'])], failures: [] },
     { groups: [group('a', Array.from({ length: 1025 }, (_, i) => String(i)))], failures: [] }]) {
-    await assert.rejects(createPdfModelOptions({ async modelCatalog() { return value } }, llm, signal)({}, signal),
+    await assert.rejects(createPdfModelOptions(() => ({ async catalog() { return value } }), llm, signal)({}, signal),
       { code: 'pdf/model-catalog-unavailable' })
   }
   assert.equal(probes, 0)
@@ -118,7 +118,7 @@ test('request cancellation and plugin unload reject noncooperative catalog work 
   for (const owner of ['request', 'plugin'] as const) {
     const caller = new AbortController(), lifetime = new AbortController(), gate = deferred<unknown>()
     let probes = 0
-    const read = createPdfModelOptions({ modelCatalog: () => gate.promise }, () => ({ async resolveModelInfo() {
+    const read = createPdfModelOptions(() => ({ catalog: () => gate.promise }), () => ({ async resolveModelInfo() {
       probes++; return { inputModalities: ['image'] }
     } }), lifetime.signal)
     const pending = read({}, caller.signal)
@@ -135,7 +135,7 @@ test('request cancellation and plugin unload reject noncooperative catalog work 
 test('cancellation is forwarded to metadata probes and a bounded timeout does not retain a request', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const lifetime = new AbortController(), entered = deferred<AbortSignal>()
-  const read = createPdfModelOptions({ async modelCatalog() { return { groups: [group('a', ['slow'])], failures: [] } } },
+  const read = createPdfModelOptions(() => ({ async catalog() { return { groups: [group('a', ['slow'])], failures: [] } } }),
     () => ({ async resolveModelInfo(_provider, _model, active) {
       entered.resolve(active)
       return new Promise<never>(() => {})
@@ -152,7 +152,7 @@ test('request abort or unload during metadata inspection cannot publish a late v
   for (const owner of ['request', 'plugin'] as const) {
     const caller = new AbortController(), lifetime = new AbortController()
     const entered = deferred<AbortSignal>(), gate = deferred<unknown>()
-    const read = createPdfModelOptions({ async modelCatalog() { return { groups: [group('a', ['late'])], failures: [] } } },
+    const read = createPdfModelOptions(() => ({ async catalog() { return { groups: [group('a', ['late'])], failures: [] } } }),
       () => ({ async resolveModelInfo(_provider, _model, active) { entered.resolve(active); return gate.promise } }), lifetime.signal)
     const pending = read({}, caller.signal)
     const rejected = assert.rejects(pending, { code: 'pdf/model-catalog-cancelled' })

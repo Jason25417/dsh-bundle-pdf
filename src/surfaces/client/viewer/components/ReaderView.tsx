@@ -22,10 +22,10 @@ type CardBinding = Pick<AnnotationCommentCardProps, 'viewport' | 'getAnchor' | '
 
 export interface ReaderViewProps {
   t(key: string): string
-  readerElement: RefObject<HTMLDivElement>
-  readerBody: RefObject<HTMLDivElement>
+  readerElement: RefObject<HTMLDivElement | null>
+  readerBody: RefObject<HTMLDivElement | null>
   scrollRoot: HTMLDivElement | null
-  menuRef: RefObject<HTMLDetailsElement>
+  menuRef: RefObject<HTMLDetailsElement | null>
   editable: boolean
   selected?: PdfAnnotation
   onDismissContext(): void

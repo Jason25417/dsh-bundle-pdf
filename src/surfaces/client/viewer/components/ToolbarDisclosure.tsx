@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { ReaderPopover } from './ReaderPopover.js'
 
 /** Inline menus share dismissal and focus rules; portaled menus use ReaderPopover. */
-export function useInlineDisclosure(details: React.RefObject<HTMLDetailsElement>,
+export function useInlineDisclosure(details: React.RefObject<HTMLDetailsElement | null>,
   trigger: React.RefObject<HTMLElement | null>, enabled = true) {
   const close = (restoreFocus = false) => {
     if (details.current) details.current.open = false
@@ -31,7 +31,7 @@ export function useInlineDisclosure(details: React.RefObject<HTMLDetailsElement>
 /** Shared toolbar dropdown shell; callers own the choices and selected state. */
 export function ToolbarDisclosure({ detailsRef, triggerRef, className, menuClassName, menuStyleProperties, label, menuLabel,
   disabled, onOpen, onOpenChange, children, trigger }: {
-  detailsRef: React.RefObject<HTMLDetailsElement>
+  detailsRef: React.RefObject<HTMLDetailsElement | null>
   triggerRef?: React.Ref<HTMLElement>
   className: string
   menuClassName?: string

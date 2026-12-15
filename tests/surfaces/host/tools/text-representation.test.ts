@@ -50,7 +50,7 @@ async function fixture() {
   state.workspaces, pdf, contexts, references, state.files, navigation, retrieval)
   const run = (name: string, input: unknown) => tools.get(name)!.execute(input, { agent, signal })
   const opened = await run('pdf_open', { path: '/fixtures/native.pdf' }) as { documentId: string }
-  return { state, pdf, references, contexts, navigation, run, opened,
+  return { state, pdf, retrieval, references, contexts, navigation, run, opened,
     recognitions: () => recognitions,
     async dispose() { await dispose(); navigation.dispose(); contexts.dispose(); embeddings.dispose()
       await pdf.dispose(); await state.workspaces.dispose() } }
@@ -65,6 +65,7 @@ test('pages with unmapped symbols keep native text for Reader, selection evidenc
       const native = await f.pdf.readPageText(sessionId, id, 2, signal)
       assert.ok(native.content.quality!.unmappedCharacters > 0, 'the real PDF has a damaged Unicode mapping')
       assert.ok(joinPageText(native.content.items).includes(passage))
+      await f.retrieval.prepare(sessionId, { documentId: id }, signal)
       const result = await f.run('pdf_semantic_search', { documentId: id, query: 'generalization', topK: 4 }) as {
         status: string; candidates: Array<{ page: number; quote: string; annotationStatus: string; evidence: PdfTextEvidence }> }
       assert.equal(result.status, 'complete')

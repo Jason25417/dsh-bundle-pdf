@@ -97,6 +97,7 @@ test('alternative block representations collapse after branch ranking while repe
   for (const mode of ['lexical', 'semantic', 'hybrid'] as const) {
     const f = fixture([{ text, source: 'pdf-text', units }], { embedding: true })
     try {
+      if (mode !== 'lexical') await f.service.prepare('session', { documentId: 'doc' })
       const result = await f.service.search('session', { ...search, mode })
       assert.equal(result.coverage.totalChunks, 4)
       assert.equal(result.chunks.length, 2)
@@ -132,6 +133,7 @@ test('long native block subranges survive duplicate collapse and never widen to 
     assert.equal(result.chunks.length, 1, 'default size needs one native chunk')
     f.ports.embedding = { select: () => ({ fingerprint: 'small-input', dimensions: 2, maxBatchSize: 16, maxInputCharacters: 96,
       async embed(texts) { return texts.map(() => [1, 0]) } }) }
+    await f.service.prepare('session', { documentId: 'doc' })
     const semantic = await f.service.search('session', { ...search, mode: 'semantic' })
     assert.equal(semantic.chunks.length, chunks.length)
     assert.equal(new Set(semantic.chunks.map(chunk => chunk.representation!.id)).size, 1)
@@ -160,14 +162,15 @@ test('pipeline identities invalidate ready fences, continuations and page cache 
   const f = fixture(new Array<RetrievalPage>(2).fill({ text: 'needle same text', source: 'pdf-text' }),
     { identity: 'pipeline-a', embedding: true, pagesPerStep: 1 })
   try {
-    const first = await f.service.search('session', { ...search, mode: 'semantic' })
-    assert.equal(first.status, 'building')
-    const complete = await f.service.search('session', { ...search, mode: 'semantic', cursor: first.nextCursor })
+    assert.equal(await f.service.prepareSlice('session', { documentId: 'doc' }), false)
+    await assert.rejects(f.service.search('session', { ...search, mode: 'semantic' }), { code: 'pdf/index-not-ready' })
+    await f.service.prepare('session', { documentId: 'doc' })
+    const complete = await f.service.search('session', { ...search, mode: 'semantic' })
     assert.equal(complete.status, 'complete')
     assert.equal(f.state.documentEmbeddings, 1)
     f.state.identity = 'pipeline-b'
     assert.throws(() => f.service.validate('session', complete), { code: 'pdf/stale-reader' })
-    await assert.rejects(f.service.search('session', { ...search, mode: 'semantic', cursor: first.nextCursor }), { code: 'pdf/stale-reader' })
+    await assert.rejects(f.service.search('session', { ...search, mode: 'semantic' }), { code: 'pdf/index-not-ready' })
     await f.service.prepare('session', { documentId: 'doc' })
     assert.equal(f.state.reads, 4)
     assert.equal(f.state.documentEmbeddings, 1, 'identical text reuses model vectors across extraction pipelines')
@@ -255,7 +258,9 @@ test('sessions with different extraction policies keep separate indexes while re
   const f = fixture([{ text: 'needle same text', source: 'pdf-text' }], { embedding: true })
   f.ports.pages.identity = session => `pipeline-${session}`
   try {
+    await f.service.prepare('a', { documentId: 'doc' })
     const a = await f.service.search('a', { ...search, mode: 'semantic' })
+    await f.service.prepare('b', { documentId: 'doc' })
     const b = await f.service.search('b', { ...search, mode: 'semantic' })
     assert.notEqual(a.indexGeneration, b.indexGeneration)
     assert.equal(f.state.reads, 2)
@@ -274,29 +279,25 @@ test('partial representations are checkpointed and normal resume repairs the mis
     warnings: ['Image description failed; resume to retry.'] }]
   const f = fixture(pages, { identity: 'partial-pipeline', embedding: true })
   try {
-    const result = await f.service.search('session', { ...search, mode: 'semantic' })
-    assert.equal(result.status, 'incomplete')
-    assert.equal(result.chunks[0]!.text, pages[0]!.text)
-    assert.equal(result.nextCursor, undefined)
-    assert.equal(result.coverage.indexedPages, 1)
-    assert.deepEqual(result.coverage.failedPages, [{ page: 1, attempts: 1, code: 'pdf/index-image-unavailable' }])
+    await assert.rejects(f.service.prepare('session', { documentId: 'doc' }), { code: 'pdf/retrieval-incomplete' })
+    await assert.rejects(f.service.search('session', { ...search, mode: 'semantic' }), { code: 'pdf/index-not-ready' })
     assert.equal(f.data.has(pageCacheKey('/content-units.pdf', 'same-original', 1, 'partial-pipeline')), false,
       'the general page cache must not claim an incomplete representation is complete')
     const head = [...f.data.values()].find(value => value && typeof value === 'object' && 'pending' in value) as { key: string; pending: { id: string } }
     const checkpoint = await readIndexPage({ get: async key => f.data.get(key), set: async () => {} }, head.key, head.pending.id, 1, 2, 1200)
     assert.equal(checkpoint!.record.content.text, pages[0]!.text)
     assert.equal(checkpoint!.record.failure!.code, 'pdf/index-image-unavailable')
-    const again = await f.service.search('session', { ...search, mode: 'semantic' })
-    assert.equal(again.status, 'incomplete'); assert.equal(again.coverage.totalChunks, 1)
+    assert.equal(checkpoint!.chunks.length, 1)
+    assert.equal(checkpoint!.vectors.size, 1)
     assert.equal(f.state.documentEmbeddings, 1, 'retrying an optional layer does not encode unchanged native text again')
     const beforeRepair = f.state.reads
     pages[0] = { text: 'needle native remains usable', source: 'pdf-text',
       units: [native('native', 'needle native remains usable'), unit('figure', 'image-description', 'needle repaired image insight')] }
     await f.service.prepare('session', { documentId: 'doc' })
     const refreshed = await f.service.search('session', { ...search, mode: 'semantic' })
-    assert.equal(refreshed.status, 'complete'); assert.equal(refreshed.indexGeneration, result.indexGeneration)
+    assert.equal(refreshed.status, 'complete'); assert.equal(refreshed.indexGeneration, head.pending.id)
     assert.equal(refreshed.coverage.totalChunks, 2)
-    assert.equal(refreshed.chunks.find(chunk => chunk.source === 'pdf-text')!.id, result.chunks[0]!.id)
+    assert.equal(refreshed.chunks.find(chunk => chunk.source === 'pdf-text')!.id, checkpoint!.chunks[0]!.id)
     assert.equal(f.state.documentEmbeddings, 2, 'only the newly available image description is encoded')
     assert.deepEqual(refreshed.coverage.failedPages, [])
     assert.equal(f.state.reads, beforeRepair + 1)
@@ -333,8 +334,10 @@ test('structure rebuild reuses verified representations while source changes and
   f.ports.embedding!.select = session => ({ ...originalSelect(session)!, fingerprint: `model-${configuration}`, configurationIdentity: configuration })
   try {
     const lexical = await f.service.search('session', search)
+    await f.service.prepare('session', { documentId: 'doc' })
     const semanticA = await f.service.search('session', { ...search, mode: 'semantic' })
     configuration = 'b'
+    await f.service.prepare('session', { documentId: 'doc' })
     const semanticB = await f.service.search('session', { ...search, mode: 'semantic' })
     f.state.identity = 'policy-b'
     const otherPolicy = await f.service.search('session', search)

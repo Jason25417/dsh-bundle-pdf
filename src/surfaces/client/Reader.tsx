@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PdfRect } from '../../shared/pdf-types.js'
+import { DocumentIndexPanel } from './indexing/DocumentIndexPanel.js'
 import type { ReaderProps } from './contracts.js'
 import type { AgentNavigationRequest } from '../../contracts/navigation.js'
 import type { WorkspaceSnapshot } from '../../shared/contracts.js'
@@ -452,7 +453,9 @@ export function Reader(props: ReaderProps) {
     search, translation,
     rememberTargetLanguage: props.rememberTranslationTargetLanguage,
     translationEngine: settings.translationEngine, translationRegistry: props.translation,
-    indexing: protectedDocument ? undefined : indexing.control,
+    indexPanel: sidebarSnapshot && indexing.control ? <DocumentIndexPanel
+      key={JSON.stringify([sessionId, sidebarSnapshot.id])} control={indexing.control} active={sidebar.visibleSection === 'index'}
+      contentVersion={sidebarSnapshot.contentVersion} t={t} /> : undefined,
     onReturnToOcr: () => showSidebar('ocr'),
     t })
   const goBack = () => navigateHistory()

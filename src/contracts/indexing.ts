@@ -32,9 +32,25 @@ export const documentIndexPolicySchema = z.object({
   indexScanPages: z.boolean(), indexImageDescriptions: z.boolean(),
 }).strict()
 export type PdfDocumentIndexPolicy = z.infer<typeof documentIndexPolicySchema>
+const indexId = z.string().regex(/^[a-f0-9]{64}$/)
+const cachedIndexSchema = z.object({
+  id: indexId, model: z.string().min(1).max(512),
+  fromPage: z.number().int().positive(), toPage: z.number().int().positive(),
+  policy: documentIndexPolicySchema,
+  state: z.enum(['reusable', 'incomplete', 'incompatible', 'damaged', 'unavailable']),
+  reason: z.enum(['ready', 'incomplete', 'document-changed', 'model-changed', 'content-settings-changed', 'damaged', 'engine-unavailable']),
+  indexedPages: z.number().int().nonnegative().optional(), embeddedChunks: z.number().int().nonnegative().optional(),
+}).strict().refine(row => row.fromPage <= row.toPage, 'Invalid index page range')
+/** Inventory describes verified persistent data for one authorized document. */
+export const indexInventorySchema = z.object({
+  indexes: z.array(cachedIndexSchema), currentKey: indexId.optional(),
+  unavailableReason: z.literal('engine-unavailable').optional(),
+}).strict()
+export type PdfCachedIndex = z.infer<typeof cachedIndexSchema>
+export type PdfIndexInventory = z.infer<typeof indexInventorySchema>
 export const documentIndexSettingsSchema = z.object({
   documentId, revision: z.number().int().nonnegative(), policy: documentIndexPolicySchema,
-  enabled: z.boolean(),
+  enabled: z.boolean(), cacheRevision: z.string().max(128).optional(),
 }).strict()
 export type PdfDocumentIndexSettings = z.infer<typeof documentIndexSettingsSchema>
 export const indexingProgressSchema = z.object({
@@ -56,9 +72,12 @@ export const indexingTaskSchema = z.object({
 export const indexingSnapshotSchema = z.object({
   revision: z.string().min(1).max(128), enabled: z.boolean(), tasks: z.array(indexingTaskSchema).max(64),
   documents: z.array(documentIndexSettingsSchema).max(1024).optional(),
+  inventory: indexInventorySchema.optional(),
 }).strict()
 export const indexingRequestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('status'), sessionId, revision: z.string().min(1).max(128).optional() }).strict(),
+  z.object({ action: z.literal('inspect'), sessionId, documentId }).strict(),
+  z.object({ action: z.literal('delete'), sessionId, documentId, indexId }).strict(),
   z.object({ action: z.literal('start'), sessionId, documentId }).strict(),
   z.object({ action: z.literal('resume'), sessionId, documentId }).strict(),
   z.object({ action: z.literal('rebuild'), sessionId, documentId }).strict(),
