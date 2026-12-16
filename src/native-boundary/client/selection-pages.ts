@@ -52,10 +52,10 @@ export function createSelectionPages(options: {
 
   return {
     get: (page: number) => pages.get(String(page)),
-    load(page: number) {
+    async load(page: number) {
       options.signal.throwIfAborted()
       const cached = pages.get(String(page))
-      if (cached || unavailable.has(page)) return Promise.resolve(cached ?? null)
+      if (cached || unavailable.has(page)) return cached ?? null
       const existing = pending.get(page)
       if (existing) return existing
       const task = readPage(page).finally(() => pending.delete(page))

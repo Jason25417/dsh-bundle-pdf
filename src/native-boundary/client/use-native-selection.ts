@@ -24,6 +24,7 @@ type Drag = {
 }
 const noFragments: ReadonlyMap<number, Fragment> = new Map()
 const selectionKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'])
+const isCancelledRead = (error: unknown) => !!error && typeof error === 'object' && 'name' in error && (error.name === 'AbortError' || error.name === 'AbortException')
 
 function dragPoint(current: Drag, views: Map<number, PageView>): Point | undefined {
   const { root, x, y } = current
@@ -132,7 +133,7 @@ export function useNativeSelection(options: {
           && latest.current.revision === revision && data) {
           setSemantic({ owner: pages, revision, page: data.page, text: data.text })
         }
-      }).catch(error => { if (!disposed && latest.current.pages === pages && latest.current.revision === revision) latest.current.onError(error) })
+      }).catch(error => { if (!disposed && !isCancelledRead(error) && latest.current.pages === pages && latest.current.revision === revision) latest.current.onError(error) })
     }, 160)
     return () => { disposed = true; clearTimeout(timer) }
   }, [pages, revision, active, visiblePage])

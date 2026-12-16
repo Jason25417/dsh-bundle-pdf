@@ -88,6 +88,43 @@ test('current-page semantic text remains available while native selection is dis
   }
 })
 
+test('aborted selection page loads reject asynchronously and retirement aborts do not surface as errors', async () => {
+  const { dom, install, restore } = createDom()
+  install({ Element: dom.Element })
+  const root = createRoot(dom.document.getElementById('root')!)
+  const abortedLifetime = new AbortController()
+  const abortedPages = createSelectionPages({ signal: abortedLifetime.signal, cropBox: () => [0, 0, 100, 100],
+    read: async () => { throw new Error('should not read after abort') } })
+  abortedLifetime.abort()
+  const abortedLoad = abortedPages.load(1)
+  await assert.rejects(abortedLoad, { name: 'AbortError' })
+
+  const activeLifetime = new AbortController()
+  const semanticFailure = new Error('semantic read failed')
+  const failingPages = createSelectionPages({ signal: activeLifetime.signal, cropBox: () => [0, 0, 100, 100],
+    read: async () => { throw semanticFailure } })
+  const views = { current: new Map<number, PageView>() }
+  const reportedErrors: unknown[] = []
+  function ReaderHarness({ pages }: { pages: typeof abortedPages }) {
+    useNativeSelection({ pages, views, active: true, revision: 1, visiblePage: 1,
+      canSelect: () => false, onSelect: () => {}, onError: error => reportedErrors.push(error) })
+    return null
+  }
+  try {
+    await act(async () => root.render(createElement(ReaderHarness, { pages: abortedPages })))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)) })
+    assert.deepEqual(reportedErrors, [])
+
+    await act(async () => root.render(createElement(ReaderHarness, { pages: failingPages })))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)) })
+    assert.deepEqual(reportedErrors, [semanticFailure])
+  } finally {
+    await act(async () => root.unmount())
+    activeLifetime.abort()
+    restore()
+  }
+})
+
 test('positioned selection hits a caret and returns only the covered word with line-sized quads', () => {
   const page = createSelectionPage(1, [glyph(0, 'A', 0), { index: 1, end: 2, text: ' ', line: 0, quad: null },
     glyph(2, 'c', 10), glyph(3, 'a', 15), glyph(4, 't', 20), { index: 5, end: 7, text: '\n', line: 0, quad: null },
