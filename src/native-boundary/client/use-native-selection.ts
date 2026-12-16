@@ -220,7 +220,7 @@ export function useNativeSelection(options: {
     if (!current.moved) {
       if (Math.hypot(event.clientX - current.x, event.clientY - current.y) < 3) return
       current.moved = true
-      current.root.setPointerCapture?.(event.pointerId)
+      try { current.root.setPointerCapture?.(event.pointerId) } catch {}
     }
     current.x = event.clientX
     current.y = event.clientY

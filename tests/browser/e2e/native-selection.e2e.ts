@@ -133,7 +133,7 @@ it('copies and persists a cross-page PDFium selection without building glyph DOM
     await page.evaluate(() => navigator.clipboard.writeText(''))
     await page.keyboard.press('ControlOrMeta+c')
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(labels.join('\n'))
-    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.pageErrors, tripwire.pageErrors.join('\n')).toEqual([])
   } finally {
     await browser?.close()
     await scaffold.close()
@@ -195,7 +195,7 @@ it.skipIf(!MODEL_FIXTURE_AVAILABLE)('passes a PDFium selection unchanged to tran
     expect(await materials.getByText(question, { exact: true }).count()).toBe(1)
     expect(await scroll.locator('span[data-pdf-run]').count()).toBe(0)
     expect(await page.evaluate(() => window.getSelection()?.toString().trim() ?? '')).toBe('')
-    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.pageErrors, tripwire.pageErrors.join('\n')).toEqual([])
   } finally {
     await browser?.close()
     await scaffold.close()
@@ -234,7 +234,7 @@ it('keeps real rotated text selectable through the browser fallback', async () =
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(scaffold.authenticatedUrl).origin })
     await actions.getByRole('button', { name: 'Copy text', exact: true }).click()
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(labels[0])
-    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.pageErrors, tripwire.pageErrors.join('\n')).toEqual([])
   } finally {
     await browser?.close()
     await scaffold.close()

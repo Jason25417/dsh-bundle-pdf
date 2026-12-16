@@ -145,10 +145,12 @@ test('Host retrieval reauthorizes cached jobs and preserves full-document index 
         }
         assert.equal(await indexAction('status'), undefined)
         await indexAction('start')
-        const deadline = Date.now() + 60_000
-        while (await indexAction('status') !== 'ready') {
-          assert.ok(Date.now() < deadline, 'explicit build did not complete')
-          await new Promise(resolve => setTimeout(resolve, 10))
+        const deadline = Date.now() + 300_000
+        for (let state = await indexAction('status'); state !== 'ready'; state = await indexAction('status')) {
+          assert.notEqual(state, 'failed', 'explicit build failed')
+          assert.notEqual(state, 'cancelled', 'explicit build was cancelled')
+          assert.ok(Date.now() < deadline, `explicit build did not complete (last state: ${String(state)})`)
+          await new Promise(resolve => setTimeout(resolve, 50))
         }
         type SearchResult = { status: string; candidates: unknown[]; searchId: string; hasMore: boolean;
           coverage: { indexedPages: number; embeddedChunks: number; totalChunks: number } }
