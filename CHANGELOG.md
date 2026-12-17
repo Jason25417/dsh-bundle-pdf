@@ -4,6 +4,10 @@ All notable user-visible changes to this project are documented here. Versions f
 
 ## [Unreleased]
 
+### Fixed
+
+- Error and warning text in the reader, index settings, and evidence cards now follows the host theme and stays readable in dark mode.
+
 ## [0.1.13] - 2026-12-15
 
 ### Added

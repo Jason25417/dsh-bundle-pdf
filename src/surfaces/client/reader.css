@@ -777,8 +777,8 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
   color: color-mix(in srgb, var(--index-tone) 65%, var(--pdf-text)); font-weight: var(--pdf-weight-medium);
 }
 .dsh-pdf-index-state[data-state="reusable"] { --index-tone: var(--dsw-alias-state-success-primary, #168459); }
-.dsh-pdf-index-state[data-state="incomplete"] { --index-tone: var(--dsw-alias-state-warning-primary, #a16b1a); }
-.dsh-pdf-index-state[data-state="damaged"] { --index-tone: var(--dsw-alias-label-danger, #ca524d); }
+.dsh-pdf-index-state[data-state="incomplete"] { --index-tone: var(--dsw-alias-state-warn-label, #a16b1a); }
+.dsh-pdf-index-state[data-state="damaged"] { --index-tone: var(--dsw-alias-state-error-primary, #ca524d); }
 .dsh-pdf-index-state::before {
   content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--index-tone);
 }
@@ -850,7 +850,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
   background: transparent; color: var(--pdf-muted); font-size: var(--pdf-type-caption); text-align: start;
 }
 .dsh-pdf-reader .dsh-pdf-index-secondary-action:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--pdf-text); }
-.dsh-pdf-index-settings-error { display: grid; gap: 2px; color: var(--pdf-danger, #b42318); font-size: var(--pdf-type-caption); overflow-wrap: anywhere; }
+.dsh-pdf-index-settings-error { display: grid; gap: 2px; color: var(--dsw-alias-state-error-primary, #b42318); font-size: var(--pdf-type-caption); overflow-wrap: anywhere; }
 @container pdf-index-settings (max-width: 180px) {
   .dsh-pdf-index-content-disclosure > summary { grid-template-columns: minmax(0, 1fr) 14px; row-gap: 2px; padding-block: 8px; }
   .dsh-pdf-index-source-summary { grid-area: 2 / 1; text-align: start; }
@@ -891,7 +891,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
 .dsh-pdf-password-prompt label { display: grid; gap: 4px; max-width: 360px; }
 .dsh-pdf-password-prompt input { min-width: 0; padding: 6px 8px; }
 .dsh-pdf-password-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.dsh-pdf-password-error { color: var(--dsw-alias-text-danger, #b42318); }
+.dsh-pdf-password-error { color: var(--dsw-alias-state-error-primary, #b42318); }
 .dsh-pdf-reader .dsh-pdf-screenshot-dialog { width: min(960px, calc(100vw - 48px)); max-height: calc(100dvh - 48px); margin: auto; padding: 0; border: 1px solid var(--pdf-border); border-radius: var(--pdf-radius); background: var(--pdf-panel); color: var(--pdf-text); box-shadow: var(--dsw-elevation-prominent); }
 .dsh-pdf-screenshot-dialog[open] { display: flex; flex-direction: column; }
 .dsh-pdf-screenshot-dialog::backdrop { background: #0008; }
@@ -929,7 +929,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
 .pdf-evidence-card-entry button:disabled{opacity:.52;cursor:not-allowed}
 .pdf-evidence-card-caveat{margin-top:8px}
 .pdf-evidence-card-raw{margin:8px 0 0;max-height:180px;overflow:auto;white-space:pre-wrap;font:var(--pdf-type-caption)/var(--pdf-leading-body) ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.pdf-evidence-card-notice{margin-top:8px;color:#a05a13;font-size:var(--pdf-type-caption)}
+.pdf-evidence-card-notice{margin-top:8px;color:color-mix(in srgb,var(--dsw-alias-state-warn-label,#a05a13) 65%,var(--dsw-alias-label-primary,#a05a13));font-size:var(--pdf-type-caption)}
 .pdf-evidence-card-inspect{margin-top:8px}
 
 .dsh-pdf-tool-rail {
@@ -1010,7 +1010,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
 .dsh-pdf-reader .dsh-pdf-mode-explanation .dsh-pdf-explanation-status-actions > button { display: grid; place-items: center; position: relative; width: 36px; height: 34px; min-height: 34px; padding: 0; border: 0; border-radius: 6px; background: transparent; }
 .dsh-pdf-explanation-materials-trigger { position: relative; }
 .dsh-pdf-mode-count { display: grid; place-items: center; position: absolute; top: 0; right: 0; min-width: 15px; height: 15px; padding: 0 2px; border: 2px solid var(--pdf-glass-shell-tint); border-radius: 8px; background: var(--pdf-accent); color: var(--dsw-alias-label-primary-foreground); font-size: 10px; line-height: 1; font-variant-numeric: tabular-nums; }
-.dsh-pdf-explanation-error-dot { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 50%; background: var(--dsw-alias-label-danger, #d9383e); }
+.dsh-pdf-explanation-error-dot { position: absolute; top: 3px; right: 3px; width: 5px; height: 5px; border-radius: 50%; background: var(--dsw-alias-state-error-primary, #d9383e); }
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-mode-explanation .dsh-pdf-explanation-status-send { background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-mode-explanation .dsh-pdf-explanation-status-send:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); color: var(--dsw-alias-label-primary-foreground); }
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-mode-explanation .dsh-pdf-explanation-status-send[data-error] { background: color-mix(in srgb, var(--pdf-accent) 12%, transparent); color: var(--pdf-accent); }
@@ -1060,7 +1060,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
 }
 /* Status ink survives the shared hover and temporary write-lock styles. */
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-save-control > button.dsh-pdf-toolbar-save[data-save-state="saved-success"] { color: var(--dsw-alias-state-success-primary, #22a06b); }
-.dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-save-control > button.dsh-pdf-toolbar-save:is([data-save-state="failed"], [data-save-state="conflict"]) { color: var(--dsw-alias-label-danger, #d9383e); }
+.dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-save-control > button.dsh-pdf-toolbar-save:is([data-save-state="failed"], [data-save-state="conflict"]) { color: var(--dsw-alias-state-error-primary, #d9383e); }
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-save-control > button.dsh-pdf-toolbar-save[data-save-state="saving"] { color: var(--pdf-accent); }
 .dsh-pdf-reader .dsh-pdf-tool-rail .dsh-pdf-save-control > button.dsh-pdf-toolbar-save[data-save-state="dirty"] { color: var(--pdf-text); }
 @container pdf-workspace (min-height: 640px) {
@@ -1135,7 +1135,7 @@ svg.dsh-pdf-selection-overlay ~ .dsh-pdf-ocr-layer ::selection { background: tra
 .dsh-pdf-save-as-target { margin: -3px 0 0; min-height: 16px; color: var(--pdf-muted);
   font-size: var(--pdf-type-caption); line-height: var(--pdf-leading-caption); }
 .dsh-pdf-save-as-field-error, .dsh-pdf-save-as-error { margin: -6px 0 0;
-  color: var(--dsw-alias-label-error, #bd303c); font-size: var(--pdf-type-caption); line-height: var(--pdf-leading-compact); overflow-wrap: anywhere; }
+  color: var(--dsw-alias-state-error-primary, #bd303c); font-size: var(--pdf-type-caption); line-height: var(--pdf-leading-compact); overflow-wrap: anywhere; }
 .dsh-pdf-save-as-error { margin: 0; padding: 9px 10px; border-radius: var(--pdf-chrome-control-radius);
   background: var(--dsw-alias-interactive-bg-hover-danger); }
 .dsh-pdf-save-as-replacement { display: flex; flex-direction: column; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
